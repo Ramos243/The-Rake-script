@@ -35,6 +35,11 @@ local fireclick  = fireclickdetector
 local fireSignal = firesignal
 local getConns   = getconnections
 local fireTouch  = firetouchinterest
+local m1press    = mouse1press
+local m1release  = mouse1release
+
+local vim   -- VirtualInputManager (clique real)
+pcall(function() vim = game:GetService("VirtualInputManager") end)
 
 -- ══════════════════════════════════════
 -- CONFIG
@@ -241,6 +246,46 @@ local function aimError(aimPos)
 end
 
 -- ══════════════════════════════════════
+-- INPUT REAL
+-- Tool:Activate() só dispara o evento LOCAL — o servidor não recebe o clique.
+-- Por isso a mira funcionava mas o item não "usava". Aqui o clique vai como
+-- input de verdade: VirtualInputManager -> mouse1press do executor ->
+-- Activate/Deactivate só como último recurso.
+-- ══════════════════════════════════════
+local function mouseButton(down)
+    local vs = camera.ViewportSize
+    if vim then
+        local ok = pcall(function()
+            vim:SendMouseButtonEvent(vs.X / 2, vs.Y / 2, 0, down, game, 0)
+        end)
+        if ok then return true end
+    end
+    local fn = down and m1press or m1release
+    if fn then
+        return (pcall(fn)) and true or false
+    end
+    return false
+end
+
+local function toolDown(tool)
+    if not mouseButton(true) then
+        pcall(function() tool:Activate() end)
+    end
+end
+
+local function toolUp(tool)
+    if not mouseButton(false) then
+        pcall(function() if tool then tool:Deactivate() end end)
+    end
+end
+
+local function clickOnce(tool)
+    toolDown(tool)
+    task.wait(0.04)
+    toolUp(tool)
+end
+
+-- ══════════════════════════════════════
 -- STUNSTICK TRIGGERBOT
 -- Ativa sozinho: stick equipado + Rake no range. Não precisa clicar.
 -- Mira suave na cabeça; só bate quando a mira chegou (ou após aimTimeout).
@@ -277,11 +322,8 @@ local function tryStick(tool, rake, rakeHRP, charHRP)
 
     local delay = cfg.stick.minDelay + math.random() * (cfg.stick.maxDelay - cfg.stick.minDelay)
     task.delay(delay, function()
-        if alive then
-            local ok = pcall(function() tool:Activate() end)
-            if not ok then
-                pcall(function() mouse1click() end)
-            end
+        if alive and tool.Parent == lp.Character then
+            clickOnce(tool)
         end
         task.wait(cfg.stick.cooldown)
         stickCD = false
@@ -291,10 +333,12 @@ end
 -- ══════════════════════════════════════
 -- UV TRIGGERBOT
 -- Ativa sozinho: UV equipada + Rake no range. Não precisa clicar.
--- Se a luz da UV desligar (superaquecimento), tenta religar a cada `retry` s.
+-- Segura o botão (clique real) enquanto o Rake está no range e solta ao sair.
+-- Se a luz da UV desligar (superaquecimento), solta e aperta de novo a cada `retry` s.
 -- ══════════════════════════════════════
-local uvFiring  = false
-local lastUvTry = 0
+local uvHeld      = false
+local uvHeldSince = 0
+local lastUvTry   = 0
 
 local function uvLightOn(tool)
     local l = tool:FindFirstChildWhichIsA("Light", true)
@@ -302,18 +346,21 @@ local function uvLightOn(tool)
     return nil   -- sem Light no item: estado desconhecido
 end
 
+local function uvRelease(tool)
+    if not uvHeld then return end
+    uvHeld = false
+    toolUp(tool)
+end
+
 local function tryUV(tool, rake, rakeHRP, charHRP)
     if not cfg.uv.enabled then
-        uvFiring = false
+        uvRelease(tool)
         return
     end
 
     local d = distTo(charHRP, rakeHRP)
     if d > cfg.uv.range then
-        if uvFiring then
-            uvFiring = false
-            pcall(function() tool:Deactivate() end)
-        end
+        uvRelease(tool)
         return
     end
 
@@ -322,16 +369,22 @@ local function tryUV(tool, rake, rakeHRP, charHRP)
     camera.CFrame  = camera.CFrame:Lerp(targetCF, cfg.uv.smooth)
 
     local now = os.clock()
-    local on  = uvLightOn(tool)
-    if on == nil then
-        if not uvFiring then
-            uvFiring = true
-            pcall(function() tool:Activate() end)
-        end
-    elseif not on and now - lastUvTry >= cfg.uv.retry then
+    if not uvHeld then
+        uvHeld      = true
+        uvHeldSince = now
+        lastUvTry   = now
+        toolDown(tool)
+    elseif uvLightOn(tool) == false
+        and now - uvHeldSince > 0.3
+        and now - lastUvTry >= cfg.uv.retry then
+        -- luz apagou (superaquecimento): solta e aperta de novo
         lastUvTry = now
-        uvFiring  = true
-        pcall(function() tool:Activate() end)
+        toolUp(tool)
+        task.delay(0.08, function()
+            if alive and uvHeld and tool.Parent == lp.Character then
+                toolDown(tool)
+            end
+        end)
     end
 end
 
@@ -342,10 +395,16 @@ local debugPrinted = {}
 
 bind(RunService.Heartbeat, function()
     local char = lp.Character
-    if not char then return end
+    if not char then
+        uvRelease(nil)
+        return
+    end
     local charHRP = char:FindFirstChild("HumanoidRootPart")
     local hum     = char:FindFirstChildOfClass("Humanoid")
-    if not charHRP or (hum and hum.Health <= 0) then return end
+    if not charHRP or (hum and hum.Health <= 0) then
+        uvRelease(nil)
+        return
+    end
 
     local rake, rakeHRP = getRake()
 
@@ -356,7 +415,7 @@ bind(RunService.Heartbeat, function()
     end
 
     if not rake or not rakeHRP or not tool then
-        uvFiring   = false
+        uvRelease(tool)
         stickSince = nil
         return
     end
@@ -373,7 +432,7 @@ bind(RunService.Heartbeat, function()
     if isUV then
         tryUV(tool, rake, rakeHRP, charHRP)
     else
-        uvFiring = false   -- trocou de item: ao voltar pra UV ela ativa de novo
+        uvRelease(tool)   -- trocou de item: ao voltar pra UV ela ativa de novo
     end
 end)
 
@@ -1192,12 +1251,7 @@ unload = function()
     sniperReturn()
     farmReturn()
 
-    if uvFiring then
-        pcall(function()
-            local t = getEquippedTool()
-            if t then t:Deactivate() end
-        end)
-    end
+    if uvHeld then uvRelease(getEquippedTool()) end
 
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     table.clear(conns)
