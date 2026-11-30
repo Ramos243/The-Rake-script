@@ -45,6 +45,9 @@ pcall(function() vim = game:GetService("VirtualInputManager") end)
 -- CONFIG
 -- ══════════════════════════════════════
 local cfg = {
+    input = {                  -- como o clique é enviado: toque (mobile) ou mouse
+        touch = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled,
+    },
     stick = {
         enabled      = false,
         range        = 10,     -- studs — só bate dentro desse raio
@@ -252,7 +255,19 @@ end
 -- input de verdade: VirtualInputManager -> mouse1press do executor ->
 -- Activate/Deactivate só como último recurso.
 -- ══════════════════════════════════════
-local function mouseButton(down)
+local TOUCH_ID = 1
+local heldVia  = nil   -- "touch" | "mouse" enquanto o botão está apertado
+
+-- Toque virtual no centro: mantém o jogo em modo touch (o analógico continua valendo).
+local function sendTouch(down)
+    if not vim then return false end
+    local vs = camera.ViewportSize
+    return (pcall(function()
+        vim:SendTouchEvent(TOUCH_ID, down and 0 or 2, vs.X / 2, vs.Y / 2)
+    end))
+end
+
+local function sendMouse(down)
     local vs = camera.ViewportSize
     if vim then
         local ok = pcall(function()
@@ -265,6 +280,22 @@ local function mouseButton(down)
         return (pcall(fn)) and true or false
     end
     return false
+end
+
+local function mouseButton(down)
+    if down then
+        if cfg.input.touch and sendTouch(true) then
+            heldVia = "touch"
+            return true
+        end
+        heldVia = "mouse"
+        return sendMouse(true)
+    end
+    local via = heldVia
+    heldVia = nil
+    if via == "touch" then return sendTouch(false) end
+    if via == "mouse" then return sendMouse(false) end
+    return true   -- nada apertado
 end
 
 local function toolDown(tool)
@@ -1539,6 +1570,10 @@ makeToggle(pages["Combate"], "UV Triggerbot", 40,
     function(v) cfg.uv.enabled = v end)
 
 makeLabel(pages["Combate"], "Ativam sozinhos ao segurar o item perto do Rake. Sem clicar.", 86, 32)
+
+makeChip(pages["Combate"], "Clique por toque (mobile)", 0, 124, 190,
+    function() return cfg.input.touch end,
+    function(v) cfg.input.touch = v end)
 
 makeToggle(pages["ESP"], "Tracker (studs reais)", 0,
     function() return cfg.tracker.enabled end,
