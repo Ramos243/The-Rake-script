@@ -8,6 +8,7 @@ local RunService             = game:GetService("RunService")
 local UserInputService       = game:GetService("UserInputService")
 local TweenService           = game:GetService("TweenService")
 local ProximityPromptService = game:GetService("ProximityPromptService")
+local PathfindingService     = game:GetService("PathfindingService")
 local StatsService           = game:GetService("Stats")
 
 local lp     = Players.LocalPlayer
@@ -50,12 +51,13 @@ local cfg = {
         touch = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled,
     },
     stick = {
-        enabled      = false,
+        enabled      = true,   -- liga sozinho ao segurar o stick perto do Rake
         range        = 10,     -- studs — só bate dentro desse raio
         aim          = true,   -- mira a câmera no Rake
         face         = true,   -- gira o personagem (só o giro) pro Rake na hora do golpe
-        useHead      = false,  -- mira no centro do corpo: acerta mais que a cabeça
-        aimOffset    = 0.4,    -- studs acima do HRP (só se não usar Head)
+        useHead      = false,  -- stick mira no tronco (acerto de melee é mais confiável)
+        headLift     = 0.3,    -- studs acima da Head (se useHead)
+        aimOffset    = 1.0,    -- studs acima do HRP quando não usa Head
         lead         = 0.08,   -- s base de antecipação (+ ping/2 automático)
         smooth       = 16,     -- velocidade da câmera (1/s). maior = mais rápido
         aimTolerance = 6,      -- graus: só bate quando a mira chegou perto disso
@@ -67,11 +69,12 @@ local cfg = {
         cooldown     = 0.6,    -- tempo entre swings (câmera fica LIVRE aqui)
     },
     uv = {
-        enabled   = false,
-        range     = 20,        -- studs — só ativa dentro desse raio
+        enabled   = true,      -- liga sozinha ao segurar a UV perto do Rake
+        range     = 25,        -- studs — só ativa dentro desse raio
         face      = true,      -- gira o personagem pro Rake enquanto a UV está ligada
-        useHead   = false,
-        aimOffset = 0.8,
+        useHead   = true,      -- mira na CABEÇA (mais dano), um pouco acima dela
+        headLift  = 0.5,       -- studs acima da Head
+        aimOffset = 2.2,       -- studs acima do HRP se o Rake não tiver Head
         lead      = 0.06,
         smooth    = 14,        -- velocidade da câmera (1/s)
         retry     = 1.0,       -- s entre tentativas de religar (superaquecimento)
@@ -101,24 +104,24 @@ local cfg = {
         guiRadius   = 45,      -- só procura tela de escolha perto da caixa
     },
     open = {
-        enabled = false,       -- prompt da caixa vira instantâneo e abre sozinho
+        enabled = false,       -- prompt da caixa vira instantâneo e abre sozinho (sem aumentar alcance)
         range   = 16,
-        reach   = 120,         -- MaxActivationDistance aplicado nos prompts da caixa
     },
     sniper = {
         enabled     = false,
-        teleport    = false,   -- opt-in: vai até a caixa, pega, volta
-        maxTries    = 80,      -- ~10s de tentativas por caixa
-        returnAfter = 6,       -- s: volta ao ponto de origem mesmo sem sucesso
+        walk        = false,   -- opt-in: ANDA até a caixa, pega, volta andando (sem teleporte)
+        rakeSafe    = 40,      -- studs: não anda até a caixa se o Rake estiver mais perto que isso
+        maxTries    = 80,      -- ~10s de tentativas por caixa (depois de chegar)
+        returnAfter = 6,       -- s depois de chegar: volta ao ponto de origem
         items       = { uv = true, stick = true, vest = false, tracker = false, aid = false, vit = false },
     },
-    farm = {                   -- coleta scraps automaticamente (scrap -> pontos no Shop)
+    farm = {                   -- coleta scraps ANDANDO (scrap -> pontos no Shop)
         enabled        = false,
         dwell          = 0.35, -- s parado em cima de cada scrap
         rakeSafe       = 45,   -- studs: não vai atrás de scrap perto do Rake
-        pauseNearRake  = 60,   -- studs: se o Rake chegar nisso, volta e pausa
+        pauseNearRake  = 60,   -- studs: se o Rake chegar nisso, para e volta andando
         skipFor        = 90,   -- s: ignora scrap que não deu pra coletar
-        returnWhenDone = true, -- volta ao ponto inicial quando acabar
+        returnWhenDone = true, -- volta ao ponto inicial (andando) quando acabar
     },
 }
 
@@ -183,36 +186,13 @@ local function isRakeModel(v)
         and rakeValid(v)
 end
 
--- Rake em cache: revalida barato todo frame; procura de novo no máx 1x/s
--- (filhos diretos do workspace) e 1x/5s (varredura completa).
+-- Rake em cache. A BUSCA fica numa thread própria (ver LOOPS): varrer o workspace
+-- inteiro dentro do Heartbeat dava soluço de frame (o "travar").
 local rakeModel
-local lastQuick, lastDeep = 0, 0
 
 local function getRake()
     if rakeModel and rakeValid(rakeModel) then
         return rakeModel, rakeModel.HumanoidRootPart
-    end
-    rakeModel = nil
-
-    local now = os.clock()
-    if now - lastQuick < 1 then return nil, nil end
-    lastQuick = now
-
-    for _, v in ipairs(workspace:GetChildren()) do
-        if isRakeModel(v) then
-            rakeModel = v
-            return v, v.HumanoidRootPart
-        end
-    end
-
-    if now - lastDeep >= 5 then
-        lastDeep = now
-        for _, v in ipairs(workspace:GetDescendants()) do
-            if isRakeModel(v) then
-                rakeModel = v
-                return v, v.HumanoidRootPart
-            end
-        end
     end
     return nil, nil
 end
@@ -245,17 +225,20 @@ local function getPing()
     return pingMs
 end
 
--- ponto de mira: Head (se pedido e existir) senão HRP + offset, com antecipação
--- (lead base + metade do ping: o Rake que a gente vê está atrasado em relação ao servidor)
-local function getTargetPoint(rake, hrp, offset, useHead, lead)
+-- ponto de mira (c = cfg do módulo): Head + headLift se useHead e existir,
+-- senão HRP + aimOffset; com antecipação (lead base + metade do ping:
+-- o Rake que a gente vê está atrasado em relação ao servidor)
+local function getTargetPoint(rake, hrp, c)
     local base
-    if useHead then
+    if c.useHead then
         local head = rake:FindFirstChild("Head")
-        if head and head:IsA("BasePart") then base = head.Position end
+        if head and head:IsA("BasePart") then
+            base = head.Position + Vector3.new(0, c.headLift or 0, 0)
+        end
     end
-    base = base or (hrp.Position + Vector3.new(0, offset, 0))
+    base = base or (hrp.Position + Vector3.new(0, c.aimOffset, 0))
     local ok, vel = pcall(function() return hrp.AssemblyLinearVelocity end)
-    if ok and vel then base = base + vel * (lead + getPing() / 2000) end
+    if ok and vel then base = base + vel * (c.lead + getPing() / 2000) end
     return base
 end
 
@@ -269,17 +252,133 @@ end
 
 -- câmera suave independente de FPS (rate em 1/s)
 local function aimAt(aimPos, rate, dt)
-    local cf    = camera.CFrame
+    local cf  = camera.CFrame
+    local dir = aimPos - cf.Position
+    if dir.Magnitude < 0.5 then return end
+    if math.abs(dir.Unit.Y) > 0.995 then return end   -- olhando reto pra cima/baixo: lookAt quebra
     local alpha = 1 - math.exp(-rate * math.clamp(dt, 0, 0.1))
     camera.CFrame = cf:Lerp(CFrame.lookAt(cf.Position, aimPos), alpha)
 end
 
--- gira só o yaw do personagem pro alvo (posição não muda, movimento não é afetado)
+-- gira só o yaw do personagem pro alvo; só escreve se o erro passar de ~3°
+-- (posição não muda, movimento não é afetado)
 local function faceTarget(charHRP, aimPos)
     local p    = charHRP.Position
-    local flat = Vector3.new(aimPos.X, p.Y, aimPos.Z)
-    if (flat - p).Magnitude < 0.1 then return end
-    pcall(function() charHRP.CFrame = CFrame.lookAt(p, flat) end)
+    local want = Vector3.new(aimPos.X - p.X, 0, aimPos.Z - p.Z)
+    if want.Magnitude < 0.5 then return end
+    want = want.Unit
+    local look = charHRP.CFrame.LookVector
+    local cur  = Vector3.new(look.X, 0, look.Z)
+    if cur.Magnitude > 0.01 and cur.Unit:Dot(want) > 0.9986 then return end
+    pcall(function() charHRP.CFrame = CFrame.lookAt(p, p + want) end)
+end
+
+-- ══════════════════════════════════════
+-- MOVIMENTO (Auto Scrap / Sniper)
+-- Sem teleporte: PivotTo/CFrame de longe é o que o anti-cheat do jogo pega
+-- (flag -> te mata). Aqui o personagem ANDA: PathfindingService + Humanoid:MoveTo,
+-- na velocidade normal. Para se o Rake chegar perto, se você assumir o analógico
+-- ou se ficar preso. Uma coisa andando por vez (moveOwner).
+-- ══════════════════════════════════════
+local moveOwner = nil
+
+local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+
+-- retorna: chegou?, ocupado (outro módulo está andando)?
+local function walkTo(owner, target, stopDist, timeout, abortFn, rakeSafe)
+    if moveOwner and moveOwner ~= owner then return false, true end
+
+    local ch  = lp.Character
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp or hum.Health <= 0 then return false, false end
+
+    moveOwner = owner
+    local t0 = os.clock()
+
+    local function stop()
+        pcall(function() hum:MoveTo(hrp.Position) end)
+        moveOwner = nil
+    end
+
+    local function aborted()
+        if not alive or hum.Health <= 0 or not hrp.Parent then return true end
+        if os.clock() - t0 > timeout then return true end
+        if abortFn and abortFn() then return true end
+        if rakeSafe then
+            local _, rh = getRake()
+            if rh and (rh.Position - hrp.Position).Magnitude < rakeSafe then return true end
+        end
+        return false
+    end
+
+    if aborted() then
+        stop()
+        return false, false
+    end
+
+    local waypoints
+    local path = PathfindingService:CreatePath({ AgentRadius = 2.5, AgentHeight = 5, AgentCanJump = true })
+    local okc  = pcall(function() path:ComputeAsync(hrp.Position, target) end)
+    if okc and path.Status == Enum.PathStatus.Success then
+        waypoints = path:GetWaypoints()
+    else
+        waypoints = { { Position = target, Action = Enum.PathWaypointAction.Walk } }
+    end
+
+    local reached, overrideSince = false, nil
+    local startIdx = (#waypoints > 1) and 2 or 1   -- o ponto 1 é onde já estamos
+
+    for i = startIdx, #waypoints do
+        local wp = waypoints[i]
+        if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+
+        local wt0              = os.clock()
+        local lastPos, lastChk = hrp.Position, os.clock()
+
+        while true do
+            if aborted() then
+                stop()
+                return false, false
+            end
+
+            if flat(target - hrp.Position).Magnitude <= stopDist then
+                reached = true
+                break
+            end
+
+            local toWp = flat(wp.Position - hrp.Position)
+            if toWp.Magnitude < 3 then break end
+
+            -- você mexeu no analógico contra a direção: solta o controle
+            local md = hum.MoveDirection
+            if md.Magnitude > 0.1 and md:Dot(toWp.Unit) < -0.2 then
+                overrideSince = overrideSince or os.clock()
+                if os.clock() - overrideSince > 0.4 then
+                    stop()
+                    return false, false
+                end
+            else
+                overrideSince = nil
+            end
+
+            -- preso: pula; se continuar preso, passa pro próximo ponto
+            if os.clock() - lastChk > 1 then
+                if (hrp.Position - lastPos).Magnitude < 1 then hum.Jump = true end
+                lastPos, lastChk = hrp.Position, os.clock()
+            end
+            if os.clock() - wt0 > 4 then break end
+
+            hum:MoveTo(wp.Position)   -- re-emite (MoveTo expira)
+            task.wait(0.1)
+        end
+
+        if reached then break end
+    end
+
+    local ok = reached or flat(target - hrp.Position).Magnitude <= stopDist + 1.5
+    stop()
+    return ok, false
 end
 
 -- ══════════════════════════════════════
@@ -290,8 +389,9 @@ end
 -- O toque cai num ponto à direita da tela (fora da janela do script, longe do
 -- analógico e do botão de pulo). No PC usa mouse. Activate só como último recurso.
 -- ══════════════════════════════════════
-local TOUCH_ID = 9
-local heldVia  = nil   -- "touch" | "mouse" enquanto o botão está apertado
+local TOUCH_ID  = 9
+local heldVia   = nil   -- "touch" | "mouse" enquanto o botão está apertado
+local heldSince = 0
 
 local function viewPoint(fx, fy)
     local vs = camera.ViewportSize
@@ -323,6 +423,7 @@ end
 
 local function mouseButton(down)
     if down then
+        heldSince = os.clock()
         if cfg.input.touch and sendTouch(true) then
             heldVia = "touch"
             return true
@@ -365,9 +466,9 @@ end
 -- ══════════════════════════════════════
 -- STUNSTICK TRIGGERBOT
 -- Ativa sozinho: stick equipado + Rake no range. Não precisa clicar.
--- Mira no centro do corpo (com antecipação por ping) e só bate com a mira
--- fechada (aimTolerance). A câmera só fica travada na janela do golpe;
--- durante o cooldown ela volta pra você, então dá pra andar/fugir.
+-- Mira com antecipação por ping e só bate com a mira fechada (aimTolerance).
+-- A câmera só fica travada na janela do golpe; durante o cooldown ela volta
+-- pra você, então dá pra andar/fugir.
 -- ══════════════════════════════════════
 local stickCD    = false
 local stickSince = nil
@@ -396,7 +497,7 @@ local function tryStick(tool, rake, rakeHRP, charHRP, dt)
     end
     stickSince = stickSince or now
 
-    local aimPos = getTargetPoint(rake, rakeHRP, c.aimOffset, c.useHead, c.lead)
+    local aimPos = getTargetPoint(rake, rakeHRP, c)
     if c.aim then aimAt(aimPos, c.smooth, dt) end
     if c.face then faceTarget(charHRP, aimPos) end
 
@@ -415,7 +516,7 @@ local function tryStick(tool, rake, rakeHRP, charHRP, dt)
     task.delay(delay, function()
         if alive and tool.Parent == lp.Character then
             if c.face and rakeHRP.Parent and charHRP.Parent then
-                faceTarget(charHRP, getTargetPoint(rake, rakeHRP, c.aimOffset, c.useHead, c.lead))
+                faceTarget(charHRP, getTargetPoint(rake, rakeHRP, c))
             end
             clickOnce(tool)
         end
@@ -427,9 +528,10 @@ end
 
 -- ══════════════════════════════════════
 -- UV TRIGGERBOT
--- Ativa sozinho: UV equipada + Rake no range. Não precisa clicar.
--- Segura o toque/botão enquanto o Rake está no range e solta ao sair.
--- Se a luz da UV desligar (superaquecimento), solta e aperta de novo a cada `retry` s.
+-- Ativa sozinho: UV equipada + Rake no range. Só segurar o item.
+-- Mira na cabeça (um pouco acima) e segura o toque/botão enquanto o Rake está
+-- no range; solta ao sair. Se a luz da UV desligar (superaquecimento), solta e
+-- aperta de novo a cada `retry` s.
 -- ══════════════════════════════════════
 local uvHeld      = false
 local uvHeldSince = 0
@@ -461,7 +563,7 @@ local function tryUV(tool, rake, rakeHRP, charHRP, dt)
         return
     end
 
-    local aimPos = getTargetPoint(rake, rakeHRP, c.aimOffset, c.useHead, c.lead)
+    local aimPos = getTargetPoint(rake, rakeHRP, c)
     aimAt(aimPos, c.smooth, dt)
     if c.face then faceTarget(charHRP, aimPos) end
 
@@ -498,6 +600,11 @@ end
 local debugPrinted = {}
 
 bind(RunService.Heartbeat, function(dt)
+    -- trava de segurança: botão/toque virtual nunca fica preso apertado
+    if heldVia and not uvHeld and os.clock() - heldSince > 0.6 then
+        mouseButton(false)
+    end
+
     local char = lp.Character
     if not char then
         uvRelease(nil)
@@ -893,21 +1000,28 @@ end
 
 -- CAIXA DE SUPRIMENTOS
 local crateState = setmetatable({}, { __mode = "k" })
-local tpOrigin, tpSince = nil, 0
+
+-- viagem do sniper (andando): de onde saiu, se está andando, quando terminou
+local sniperOrigin = nil   -- Vector3
+local sniperTrip   = false
+local sniperDoneAt = 0
 
 local function markLooted(crate)
     looted[crate] = true
     supplyKind.remove(crate)
 end
 
+-- volta andando ao ponto de origem
 local function sniperReturn()
-    if not tpOrigin then return end
-    local ch = lp.Character
-    local o  = tpOrigin
-    tpOrigin = nil
-    if ch and ch.Parent then
-        pcall(function() ch:PivotTo(o) end)
-    end
+    if not sniperOrigin or sniperTrip then return end
+    local o = sniperOrigin
+    sniperOrigin = nil
+    sniperTrip   = true
+    task.spawn(function()
+        walkTo("sniper", o, 4, 40, nil, nil)
+        sniperTrip   = false
+        sniperDoneAt = os.clock()
+    end)
 end
 
 local function crateInteractables(crate)
@@ -937,14 +1051,37 @@ end
 
 local promptTries = setmetatable({}, { __mode = "k" })
 
+-- distância do personagem até o prompt/clique
+local function interactableDist(d)
+    local ch  = lp.Character
+    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    local p = d.Parent
+    local pos
+    if p and p:IsA("Attachment") then
+        pos = p.WorldPosition
+    elseif p and p:IsA("BasePart") then
+        pos = p.Position
+    elseif p then
+        local pp = primaryPart(p)
+        pos = pp and pp.Position
+    end
+    if not pos then return nil end
+    return (pos - hrp.Position).Magnitude
+end
+
+-- Só dispara se você está DENTRO do alcance real do prompt/clique. Aumentar o
+-- MaxActivationDistance e disparar de longe é checado pelo servidor em vários
+-- jogos (flag -> te mata), então o alcance nunca é alterado.
 local function fireInteractable(d)
+    local dist = interactableDist(d)
+    local maxd = d.MaxActivationDistance or 10
+    if not dist or dist > maxd + 2 then return false end
+
     if d:IsA("ProximityPrompt") then
         pcall(function()
             d.HoldDuration        = 0
             d.RequiresLineOfSight = false
-            if d.MaxActivationDistance < cfg.open.reach then
-                d.MaxActivationDistance = cfg.open.reach
-            end
         end)
         local n = (promptTries[d] or 0) + 1
         promptTries[d] = n
@@ -958,13 +1095,9 @@ local function fireInteractable(d)
             end)
         end
     else
-        pcall(function()
-            if d.MaxActivationDistance < cfg.open.reach then
-                d.MaxActivationDistance = cfg.open.reach
-            end
-        end)
         if fireclick then pcall(fireclick, d) end
     end
+    return true
 end
 
 local function isCratePrompt(p)
@@ -1102,6 +1235,47 @@ end
 
 local function sniperAct(crate, part, dist, st, ch)
     if not anySniperItem() then return end
+    if st.gaveUp then return end
+
+    local hrp = ch:FindFirstChild("HumanoidRootPart")
+    local now = os.clock()
+
+    -- ANDA até a caixa (sem teleporte). Só começa se o Rake estiver longe.
+    if cfg.sniper.walk and hrp and dist > 8 and not st.arrived then
+        if not st.walking and not sniperTrip and now >= (st.nextWalk or 0) then
+            st.walking, st.nextWalk = true, now + 2
+            sniperTrip   = true
+            sniperDoneAt = now
+            local setOrigin = false
+            if not sniperOrigin then
+                sniperOrigin = hrp.Position
+                setOrigin    = true
+            end
+            task.spawn(function()
+                local reached, busy = walkTo("sniper", part.Position, 6, 30,
+                    function()
+                        return not (cfg.sniper.enabled and cfg.sniper.walk)
+                            or looted[crate] or not crate.Parent
+                    end,
+                    cfg.sniper.rakeSafe)
+                st.walking   = false
+                sniperTrip   = false
+                sniperDoneAt = os.clock()
+                if busy then
+                    if setOrigin then sniperOrigin = nil end
+                elseif reached then
+                    st.arrived = true
+                else
+                    st.walkFails = (st.walkFails or 0) + 1
+                    if st.walkFails >= 3 then
+                        st.gaveUp = true
+                        print("[VANTA] Sniper: não consegui chegar na caixa " .. crate:GetFullName())
+                    end
+                end
+            end)
+        end
+        return
+    end
 
     st.tries = (st.tries or 0) + 1
     if st.tries > cfg.sniper.maxTries then
@@ -1113,17 +1287,6 @@ local function sniperAct(crate, part, dist, st, ch)
         return
     end
 
-    if cfg.sniper.teleport and not st.tp and dist > 8 then
-        st.tp = true
-        if not tpOrigin then
-            tpOrigin = ch:GetPivot()
-            tpSince  = os.clock()
-        end
-        ch:PivotTo(CFrame.new(part.Position + Vector3.new(0, 4, 0)))
-        return
-    end
-
-    local now     = os.clock()
     local canOpen = now - (st.lastOpen or 0) >= 1
     local cands   = {}
     local opened  = false
@@ -1158,7 +1321,7 @@ local function supplyStep()
     if not chrp then return end
     local now = os.clock()
 
-    if tpOrigin and now - tpSince > cfg.sniper.returnAfter then
+    if sniperOrigin and not sniperTrip and now - sniperDoneAt > cfg.sniper.returnAfter then
         sniperReturn()
     end
 
@@ -1252,19 +1415,16 @@ local function pollTools()
     knownTools = now
 end
 
--- AUTO SCRAP
+-- AUTO SCRAP (anda até cada scrap — sem teleporte)
 local farmSkip   = setmetatable({}, { __mode = "k" })
-local farmOrigin = nil
+local farmOrigin = nil   -- Vector3
 local farmWarnAt = 0
 
 local function farmReturn()
     if not farmOrigin then return end
-    local o  = farmOrigin
+    local o = farmOrigin
     farmOrigin = nil
-    local ch = lp.Character
-    if ch and ch.Parent then
-        pcall(function() ch:PivotTo(o) end)
-    end
+    walkTo("farm", o, 4, 45, nil, nil)
 end
 
 local function touchScrap(inst, part, chrp)
@@ -1273,7 +1433,8 @@ local function touchScrap(inst, part, chrp)
             fireInteractable(d)
         end
     end
-    if fireTouch then
+    -- toque forçado só quando já está em cima do scrap
+    if fireTouch and (part.Position - chrp.Position).Magnitude <= 8 then
         pcall(function()
             fireTouch(chrp, part, 0)
             fireTouch(chrp, part, 1)
@@ -1286,7 +1447,7 @@ local function farmStep()
     local chrp = ch and ch:FindFirstChild("HumanoidRootPart")
     local hum  = ch and ch:FindFirstChildOfClass("Humanoid")
     if not chrp or not hum or hum.Health <= 0 then return end
-    if tpOrigin then return end
+    if sniperOrigin or sniperTrip then return end
 
     local _, rhrp = getRake()
     if rhrp and (rhrp.Position - chrp.Position).Magnitude < cfg.farm.pauseNearRake then
@@ -1332,30 +1493,38 @@ local function farmStep()
         return
     end
 
-    if not farmOrigin then farmOrigin = ch:GetPivot() end
+    if not farmOrigin then farmOrigin = chrp.Position end
 
-    ch:PivotTo(CFrame.new(bestPart.Position + Vector3.new(0, 1, 0)))
-    task.wait(0.08)
-    touchScrap(best, bestPart, chrp)
+    local _, busy = walkTo("farm", bestPart.Position, 3, 20,
+        function() return not (cfg.farm.enabled and best.Parent) end,
+        cfg.farm.pauseNearRake)
+    if busy then return end   -- sniper está andando: tenta de novo daqui a pouco
 
-    local t0 = os.clock()
-    while alive and cfg.farm.enabled and best.Parent and os.clock() - t0 < cfg.farm.dwell do
-        task.wait(0.05)
+    local ch2   = lp.Character
+    local chrp2 = ch2 and ch2:FindFirstChild("HumanoidRootPart")
+    local close = false
+    if chrp2 and best.Parent and bestPart.Parent then
+        close = (bestPart.Position - chrp2.Position).Magnitude <= 8
+        if close then
+            touchScrap(best, bestPart, chrp2)
+            local t0 = os.clock()
+            while alive and cfg.farm.enabled and best.Parent and os.clock() - t0 < cfg.farm.dwell do
+                task.wait(0.05)
+            end
+        end
     end
     if best.Parent then
-        farmSkip[best] = os.clock() + cfg.farm.skipFor
+        farmSkip[best] = os.clock() + (close and cfg.farm.skipFor or 20)
     end
 end
 
 -- UNLOAD
 unload = function()
     if not alive then return end
-    alive = false
-
-    sniperReturn()
-    farmReturn()
+    alive = false   -- walkTo e as threads param sozinhos
 
     if uvHeld then uvRelease(getEquippedTool()) end
+    if heldVia then mouseButton(false) end
 
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     table.clear(conns)
@@ -1642,7 +1811,7 @@ makeToggle(pages["Combate"], "UV Triggerbot", 40,
     function() return cfg.uv.enabled end,
     function(v) cfg.uv.enabled = v end)
 
-makeLabel(pages["Combate"], "Ativam sozinhos ao segurar o item perto do Rake. Sem clicar.", 86, 32)
+makeLabel(pages["Combate"], "Segure o item perto do Rake: liga e mira sozinho. Sem clicar.", 86, 32)
 
 makeChip(pages["Combate"], "Clique por toque (mobile)", 0, 124, 190,
     function() return cfg.input.touch end,
@@ -1687,9 +1856,9 @@ makeToggle(pages["Supply"], "Supply Sniper", 40,
         syncKind(supplyKind)
     end)
 
-makeToggle(pages["Supply"], "TP até a caixa (sniper)", 80,
-    function() return cfg.sniper.teleport end,
-    function(v) cfg.sniper.teleport = v end)
+makeToggle(pages["Supply"], "Andar até a caixa (sniper)", 80,
+    function() return cfg.sniper.walk end,
+    function(v) cfg.sniper.walk = v end)
 
 makeLabel(pages["Supply"], "Itens do sniper (prioridade: esquerda -> direita, linha 1 depois 2)", 120, 16)
 
@@ -1712,7 +1881,7 @@ makeToggle(pages["Pontos"], "Voltar ao ponto inicial", 40,
     function() return cfg.farm.returnWhenDone end,
     function(v) cfg.farm.returnWhenDone = v end)
 
-makeLabel(pages["Pontos"], "Vai até cada scrap, pega e volta. Não vai atrás de scrap perto do Rake e pausa se ele chegar perto. Venda no Shop (Sell) pra virar pontos.", 86, 64)
+makeLabel(pages["Pontos"], "Anda até cada scrap (sem teleporte), pega e volta andando. Não vai atrás de scrap perto do Rake e para se ele chegar perto. Se você mexer no analógico, ele solta o controle. Venda no Shop (Sell) pra virar pontos.", 86, 80)
 
 showPage("Combate")
 
@@ -1785,6 +1954,40 @@ bind(UserInputService.InputBegan, function(inp, gp)
 end)
 
 -- LOOPS
+
+-- busca do Rake em thread própria: rápida nos filhos diretos do workspace (0,5s)
+-- e varredura completa em pedaços (a cada 5s) — nunca bloqueia o Heartbeat
+task.spawn(function()
+    local lastDeep = 0
+    while alive do
+        if not (rakeModel and rakeValid(rakeModel)) then
+            rakeModel = nil
+            local found
+            for _, v in ipairs(workspace:GetChildren()) do
+                if isRakeModel(v) then
+                    found = v
+                    break
+                end
+            end
+            if not found and os.clock() - lastDeep >= 5 then
+                lastDeep = os.clock()
+                local n = 0
+                for _, v in ipairs(workspace:GetDescendants()) do
+                    if not alive then return end
+                    n += 1
+                    if n % 2500 == 0 then task.wait() end
+                    if isRakeModel(v) then
+                        found = v
+                        break
+                    end
+                end
+            end
+            rakeModel = found
+        end
+        task.wait(0.5)
+    end
+end)
+
 task.spawn(function()
     while alive do
         local _, rhrp = getRake()
@@ -1865,7 +2068,7 @@ task.spawn(function()
             pcall(farmStep)
             task.wait(0.05)
         else
-            if farmOrigin then farmReturn() end
+            if farmOrigin then pcall(farmReturn) end
             task.wait(0.3)
         end
     end
