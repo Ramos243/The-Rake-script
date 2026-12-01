@@ -8,6 +8,7 @@ local RunService             = game:GetService("RunService")
 local UserInputService       = game:GetService("UserInputService")
 local TweenService           = game:GetService("TweenService")
 local ProximityPromptService = game:GetService("ProximityPromptService")
+local StatsService           = game:GetService("Stats")
 
 local lp     = Players.LocalPlayer
 local camera = workspace.CurrentCamera
@@ -51,24 +52,28 @@ local cfg = {
     stick = {
         enabled      = false,
         range        = 10,     -- studs — só bate dentro desse raio
-        aim          = true,   -- mira suave na cabeça do Rake
-        useHead      = true,   -- usa a parte "Head" do Rake se existir
-        aimOffset    = 2.2,    -- studs acima do HRP (só se não houver Head)
-        lead         = 0.06,   -- s de antecipação do movimento do Rake
-        smooth       = 0.12,   -- suavidade da câmera (0.05 = lento, 0.3 = rápido)
-        aimTolerance = 20,     -- graus: só bate quando a mira chegou perto disso
-        aimTimeout   = 0.45,   -- s: se a mira não chegar nisso, bate mesmo assim
-        minDelay     = 0.07,   -- delay mínimo antes do swing (humaniza)
-        maxDelay     = 0.16,   -- delay máximo
-        cooldown     = 0.6,    -- tempo entre swings
+        aim          = true,   -- mira a câmera no Rake
+        face         = true,   -- gira o personagem (só o giro) pro Rake na hora do golpe
+        useHead      = false,  -- mira no centro do corpo: acerta mais que a cabeça
+        aimOffset    = 0.4,    -- studs acima do HRP (só se não usar Head)
+        lead         = 0.08,   -- s base de antecipação (+ ping/2 automático)
+        smooth       = 16,     -- velocidade da câmera (1/s). maior = mais rápido
+        aimTolerance = 6,      -- graus: só bate quando a mira chegou perto disso
+        aimTimeout   = 0.5,    -- s: depois disso aceita um erro maior (aimGiveUp)
+        aimGiveUp    = 25,     -- graus: no timeout só bate se o erro for menor que isso
+        holdAfter    = 0.25,   -- s que a câmera segue travada depois do golpe
+        minDelay     = 0.05,   -- delay mínimo antes do swing (humaniza)
+        maxDelay     = 0.12,   -- delay máximo
+        cooldown     = 0.6,    -- tempo entre swings (câmera fica LIVRE aqui)
     },
     uv = {
         enabled   = false,
         range     = 20,        -- studs — só ativa dentro desse raio
-        useHead   = true,
-        aimOffset = 1.6,
-        lead      = 0.05,
-        smooth    = 0.10,
+        face      = true,      -- gira o personagem pro Rake enquanto a UV está ligada
+        useHead   = false,
+        aimOffset = 0.8,
+        lead      = 0.06,
+        smooth    = 14,        -- velocidade da câmera (1/s)
         retry     = 1.0,       -- s entre tentativas de religar (superaquecimento)
     },
     tracker = {
@@ -227,7 +232,21 @@ local function distTo(a, b)
     return (a.Position - b.Position).Magnitude
 end
 
--- ponto de mira: Head (se existir) senão HRP + offset, com antecipação
+-- ping (ms), atualizado 1x/s — usado pra antecipar o movimento do Rake
+local pingMs, pingAt = 80, 0
+local function getPing()
+    local now = os.clock()
+    if now - pingAt > 1 then
+        pingAt = now
+        pcall(function()
+            pingMs = StatsService.Network.ServerStatsItem["Data Ping"]:GetValue()
+        end)
+    end
+    return pingMs
+end
+
+-- ponto de mira: Head (se pedido e existir) senão HRP + offset, com antecipação
+-- (lead base + metade do ping: o Rake que a gente vê está atrasado em relação ao servidor)
 local function getTargetPoint(rake, hrp, offset, useHead, lead)
     local base
     if useHead then
@@ -236,7 +255,7 @@ local function getTargetPoint(rake, hrp, offset, useHead, lead)
     end
     base = base or (hrp.Position + Vector3.new(0, offset, 0))
     local ok, vel = pcall(function() return hrp.AssemblyLinearVelocity end)
-    if ok and vel then base = base + vel * lead end
+    if ok and vel then base = base + vel * (lead + getPing() / 2000) end
     return base
 end
 
@@ -248,30 +267,50 @@ local function aimError(aimPos)
     return math.deg(math.acos(dot))
 end
 
+-- câmera suave independente de FPS (rate em 1/s)
+local function aimAt(aimPos, rate, dt)
+    local cf    = camera.CFrame
+    local alpha = 1 - math.exp(-rate * math.clamp(dt, 0, 0.1))
+    camera.CFrame = cf:Lerp(CFrame.lookAt(cf.Position, aimPos), alpha)
+end
+
+-- gira só o yaw do personagem pro alvo (posição não muda, movimento não é afetado)
+local function faceTarget(charHRP, aimPos)
+    local p    = charHRP.Position
+    local flat = Vector3.new(aimPos.X, p.Y, aimPos.Z)
+    if (flat - p).Magnitude < 0.1 then return end
+    pcall(function() charHRP.CFrame = CFrame.lookAt(p, flat) end)
+end
+
 -- ══════════════════════════════════════
 -- INPUT REAL
 -- Tool:Activate() só dispara o evento LOCAL — o servidor não recebe o clique.
--- Por isso a mira funcionava mas o item não "usava". Aqui o clique vai como
--- input de verdade: VirtualInputManager -> mouse1press do executor ->
--- Activate/Deactivate só como último recurso.
+-- No CELULAR o clique vai como TOQUE (SendTouchEvent): evento de mouse faz o
+-- Roblox trocar pros controles de teclado/mouse e o analógico para de valer.
+-- O toque cai num ponto à direita da tela (fora da janela do script, longe do
+-- analógico e do botão de pulo). No PC usa mouse. Activate só como último recurso.
 -- ══════════════════════════════════════
-local TOUCH_ID = 1
+local TOUCH_ID = 9
 local heldVia  = nil   -- "touch" | "mouse" enquanto o botão está apertado
 
--- Toque virtual no centro: mantém o jogo em modo touch (o analógico continua valendo).
+local function viewPoint(fx, fy)
+    local vs = camera.ViewportSize
+    return math.floor(vs.X * fx), math.floor(vs.Y * fy)
+end
+
 local function sendTouch(down)
     if not vim then return false end
-    local vs = camera.ViewportSize
+    local x, y = viewPoint(0.80, 0.45)
     return (pcall(function()
-        vim:SendTouchEvent(TOUCH_ID, down and 0 or 2, vs.X / 2, vs.Y / 2)
+        vim:SendTouchEvent(TOUCH_ID, down and 0 or 2, x, y)
     end))
 end
 
 local function sendMouse(down)
-    local vs = camera.ViewportSize
+    local x, y = viewPoint(0.5, 0.5)
     if vim then
         local ok = pcall(function()
-            vim:SendMouseButtonEvent(vs.X / 2, vs.Y / 2, 0, down, game, 0)
+            vim:SendMouseButtonEvent(x, y, 0, down, game, 0)
         end)
         if ok then return true end
     end
@@ -298,6 +337,13 @@ local function mouseButton(down)
     return true   -- nada apertado
 end
 
+-- mantém o toque "vivo" enquanto segura (UV)
+local function inputHold()
+    if heldVia ~= "touch" or not vim then return end
+    local x, y = viewPoint(0.80, 0.45)
+    pcall(function() vim:SendTouchEvent(TOUCH_ID, 1, x, y) end)
+end
+
 local function toolDown(tool)
     if not mouseButton(true) then
         pcall(function() tool:Activate() end)
@@ -312,64 +358,83 @@ end
 
 local function clickOnce(tool)
     toolDown(tool)
-    task.wait(0.04)
+    task.wait(0.05)
     toolUp(tool)
 end
 
 -- ══════════════════════════════════════
 -- STUNSTICK TRIGGERBOT
 -- Ativa sozinho: stick equipado + Rake no range. Não precisa clicar.
--- Mira suave na cabeça; só bate quando a mira chegou (ou após aimTimeout).
+-- Mira no centro do corpo (com antecipação por ping) e só bate com a mira
+-- fechada (aimTolerance). A câmera só fica travada na janela do golpe;
+-- durante o cooldown ela volta pra você, então dá pra andar/fugir.
 -- ══════════════════════════════════════
 local stickCD    = false
 local stickSince = nil
+local lastSwing  = 0
 
-local function tryStick(tool, rake, rakeHRP, charHRP)
-    if not cfg.stick.enabled then
+local function tryStick(tool, rake, rakeHRP, charHRP, dt)
+    local c = cfg.stick
+    if not c.enabled then
         stickSince = nil
         return
     end
 
     local d = distTo(charHRP, rakeHRP)
-    if d > cfg.stick.range then
+    if d > c.range then
         stickSince = nil
         return
     end
 
     local now = os.clock()
+
+    -- fora da janela do golpe: não mexe na câmera nem no personagem
+    local engaged = (not stickCD) or (now - lastSwing) < (c.holdAfter + c.maxDelay)
+    if not engaged then
+        stickSince = nil
+        return
+    end
     stickSince = stickSince or now
 
-    local aimed = true
-    if cfg.stick.aim then
-        local aimPos   = getTargetPoint(rake, rakeHRP, cfg.stick.aimOffset, cfg.stick.useHead, cfg.stick.lead)
-        local targetCF = CFrame.lookAt(camera.CFrame.Position, aimPos)
-        camera.CFrame  = camera.CFrame:Lerp(targetCF, cfg.stick.smooth)
-        aimed = aimError(aimPos) <= cfg.stick.aimTolerance
-             or (now - stickSince) >= cfg.stick.aimTimeout
-    end
+    local aimPos = getTargetPoint(rake, rakeHRP, c.aimOffset, c.useHead, c.lead)
+    if c.aim then aimAt(aimPos, c.smooth, dt) end
+    if c.face then faceTarget(charHRP, aimPos) end
 
-    if stickCD or not aimed then return end
-    stickCD = true
+    if stickCD then return end
 
-    local delay = cfg.stick.minDelay + math.random() * (cfg.stick.maxDelay - cfg.stick.minDelay)
+    local err   = aimError(aimPos)
+    local aimed = (not c.aim)
+        or err <= c.aimTolerance
+        or ((now - stickSince) >= c.aimTimeout and err <= c.aimGiveUp)
+    if not aimed then return end
+
+    stickCD   = true
+    lastSwing = now
+
+    local delay = c.minDelay + math.random() * (c.maxDelay - c.minDelay)
     task.delay(delay, function()
         if alive and tool.Parent == lp.Character then
+            if c.face and rakeHRP.Parent and charHRP.Parent then
+                faceTarget(charHRP, getTargetPoint(rake, rakeHRP, c.aimOffset, c.useHead, c.lead))
+            end
             clickOnce(tool)
         end
-        task.wait(cfg.stick.cooldown)
-        stickCD = false
+        task.wait(c.cooldown)
+        stickCD    = false
+        stickSince = nil
     end)
 end
 
 -- ══════════════════════════════════════
 -- UV TRIGGERBOT
 -- Ativa sozinho: UV equipada + Rake no range. Não precisa clicar.
--- Segura o botão (clique real) enquanto o Rake está no range e solta ao sair.
+-- Segura o toque/botão enquanto o Rake está no range e solta ao sair.
 -- Se a luz da UV desligar (superaquecimento), solta e aperta de novo a cada `retry` s.
 -- ══════════════════════════════════════
 local uvHeld      = false
 local uvHeldSince = 0
 local lastUvTry   = 0
+local lastUvHold  = 0
 
 local function uvLightOn(tool)
     local l = tool:FindFirstChildWhichIsA("Light", true)
@@ -383,39 +448,47 @@ local function uvRelease(tool)
     toolUp(tool)
 end
 
-local function tryUV(tool, rake, rakeHRP, charHRP)
-    if not cfg.uv.enabled then
+local function tryUV(tool, rake, rakeHRP, charHRP, dt)
+    local c = cfg.uv
+    if not c.enabled then
         uvRelease(tool)
         return
     end
 
     local d = distTo(charHRP, rakeHRP)
-    if d > cfg.uv.range then
+    if d > c.range then
         uvRelease(tool)
         return
     end
 
-    local aimPos   = getTargetPoint(rake, rakeHRP, cfg.uv.aimOffset, cfg.uv.useHead, cfg.uv.lead)
-    local targetCF = CFrame.lookAt(camera.CFrame.Position, aimPos)
-    camera.CFrame  = camera.CFrame:Lerp(targetCF, cfg.uv.smooth)
+    local aimPos = getTargetPoint(rake, rakeHRP, c.aimOffset, c.useHead, c.lead)
+    aimAt(aimPos, c.smooth, dt)
+    if c.face then faceTarget(charHRP, aimPos) end
 
     local now = os.clock()
     if not uvHeld then
         uvHeld      = true
         uvHeldSince = now
         lastUvTry   = now
+        lastUvHold  = now
         toolDown(tool)
-    elseif uvLightOn(tool) == false
-        and now - uvHeldSince > 0.3
-        and now - lastUvTry >= cfg.uv.retry then
-        -- luz apagou (superaquecimento): solta e aperta de novo
-        lastUvTry = now
-        toolUp(tool)
-        task.delay(0.08, function()
-            if alive and uvHeld and tool.Parent == lp.Character then
-                toolDown(tool)
-            end
-        end)
+    else
+        if now - lastUvHold >= 0.25 then
+            lastUvHold = now
+            inputHold()
+        end
+        if uvLightOn(tool) == false
+            and now - uvHeldSince > 0.3
+            and now - lastUvTry >= c.retry then
+            -- luz apagou (superaquecimento): solta e aperta de novo
+            lastUvTry = now
+            toolUp(tool)
+            task.delay(0.08, function()
+                if alive and uvHeld and tool.Parent == lp.Character then
+                    toolDown(tool)
+                end
+            end)
+        end
     end
 end
 
@@ -424,7 +497,7 @@ end
 -- ══════════════════════════════════════
 local debugPrinted = {}
 
-bind(RunService.Heartbeat, function()
+bind(RunService.Heartbeat, function(dt)
     local char = lp.Character
     if not char then
         uvRelease(nil)
@@ -455,13 +528,13 @@ bind(RunService.Heartbeat, function()
     local isUV    = matchesAny(tool.Name, UV_NAMES)
 
     if isStick then
-        tryStick(tool, rake, rakeHRP, charHRP)
+        tryStick(tool, rake, rakeHRP, charHRP, dt)
     else
         stickSince = nil
     end
 
     if isUV then
-        tryUV(tool, rake, rakeHRP, charHRP)
+        tryUV(tool, rake, rakeHRP, charHRP, dt)
     else
         uvRelease(tool)   -- trocou de item: ao voltar pra UV ela ativa de novo
     end
