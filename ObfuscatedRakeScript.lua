@@ -47,31 +47,27 @@ pcall(function() vim = game:GetService("VirtualInputManager") end)
 -- CONFIG
 -- ══════════════════════════════════════
 local cfg = {
-    input = {                  -- como o clique é enviado: toque (mobile) ou mouse
-        touch = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled,
+    input = {                  -- como o clique é enviado
+        touch = UserInputService.TouchEnabled,   -- celular: clique SEMPRE por toque
     },
-    stick = {
-        enabled      = true,   -- liga sozinho ao segurar o stick perto do Rake
-        range        = 10,     -- studs — só bate dentro desse raio
-        aim          = true,   -- mira a câmera no Rake
-        face         = true,   -- gira o personagem (só o giro) pro Rake na hora do golpe
-        useHead      = false,  -- stick mira no tronco (acerto de melee é mais confiável)
-        headLift     = 0.3,    -- studs acima da Head (se useHead)
-        aimOffset    = 1.0,    -- studs acima do HRP quando não usa Head
-        lead         = 0.08,   -- s base de antecipação (+ ping/2 automático)
-        smooth       = 16,     -- velocidade da câmera (1/s). maior = mais rápido
-        aimTolerance = 6,      -- graus: só bate quando a mira chegou perto disso
-        aimTimeout   = 0.5,    -- s: depois disso aceita um erro maior (aimGiveUp)
-        aimGiveUp    = 25,     -- graus: no timeout só bate se o erro for menor que isso
-        holdAfter    = 0.25,   -- s que a câmera segue travada depois do golpe
-        minDelay     = 0.05,   -- delay mínimo antes do swing (humaniza)
-        maxDelay     = 0.12,   -- delay máximo
-        cooldown     = 0.6,    -- tempo entre swings (câmera fica LIVRE aqui)
+    yield = {                  -- o script larga a câmera/personagem quando VOCÊ assume
+        camera = 0.35,         -- s sem mirar depois de você arrastar a câmera
+        flee   = true,         -- se você anda pra longe do Rake, solta a mira
+    },
+    stick = {                  -- TRIGGERBOT: você mira, ele bate. Não mexe em câmera nem personagem.
+        enabled   = true,      -- liga sozinho ao segurar o stick
+        range     = 10,        -- studs — só bate dentro desse raio
+        hitRadius = 3.5,       -- studs: "tamanho" do Rake pra decidir se você está mirando nele
+        minCone   = 8,         -- graus: tolerância mínima da sua mira (de longe)
+        maxCone   = 35,        -- graus: tolerância máxima (de perto o Rake ocupa mais da tela)
+        minDelay  = 0.05,      -- delay mínimo antes do swing (humaniza)
+        maxDelay  = 0.12,      -- delay máximo
+        cooldown  = 0.6,       -- tempo entre swings
     },
     uv = {
         enabled   = true,      -- liga sozinha ao segurar a UV perto do Rake
         range     = 25,        -- studs — só ativa dentro desse raio
-        face      = true,      -- gira o personagem pro Rake enquanto a UV está ligada
+        face      = true,      -- gira o personagem pro Rake (só parado)
         useHead   = true,      -- mira na CABEÇA (mais dano), um pouco acima dela
         headLift  = 0.5,       -- studs acima da Head
         aimOffset = 2.2,       -- studs acima do HRP se o Rake não tiver Head
@@ -225,7 +221,7 @@ local function getPing()
     return pingMs
 end
 
--- ponto de mira (c = cfg do módulo): Head + headLift se useHead e existir,
+-- ponto de mira da UV (c = cfg.uv): Head + headLift se useHead e existir,
 -- senão HRP + aimOffset; com antecipação (lead base + metade do ping:
 -- o Rake que a gente vê está atrasado em relação ao servidor)
 local function getTargetPoint(rake, hrp, c)
@@ -242,6 +238,7 @@ local function getTargetPoint(rake, hrp, c)
     return base
 end
 
+-- ângulo (graus) entre pra onde a câmera aponta e o ponto
 local function aimError(aimPos)
     local cf  = camera.CFrame
     local dir = aimPos - cf.Position
@@ -382,12 +379,44 @@ local function walkTo(owner, target, stopDist, timeout, abortFn, rakeSafe)
 end
 
 -- ══════════════════════════════════════
+-- PRIORIDADE DO JOGADOR
+-- A mira da UV larga a câmera e o personagem quando VOCÊ assume:
+--   • você arrastou a câmera (metade direita da tela / mouse) -> cfg.yield.camera s
+--   • você está andando pra LONGE do Rake -> solta a mira (fugir tem prioridade)
+-- ══════════════════════════════════════
+local lastUserCam = 0
+
+bind(UserInputService.InputChanged, function(inp)
+    local mag = math.abs(inp.Delta.X) + math.abs(inp.Delta.Y)
+    if mag <= 2 then return end   -- o toque virtual parado (Delta 0) não conta
+    local t = inp.UserInputType
+    if t == Enum.UserInputType.MouseMovement
+        or (t == Enum.UserInputType.Touch and inp.Position.X > camera.ViewportSize.X * 0.5) then
+        lastUserCam = os.clock()
+    end
+end)
+
+-- retorna: devo largar a mira?, você está andando?
+local function steering(charHRP, rakeHRP, hum)
+    local moving = hum ~= nil and hum.MoveDirection.Magnitude > 0.1
+    if os.clock() - lastUserCam < cfg.yield.camera then return true, moving end
+    if cfg.yield.flee and moving then
+        local to = flat(rakeHRP.Position - charHRP.Position)
+        if to.Magnitude > 0.5 and hum.MoveDirection:Dot(to.Unit) < -0.35 then
+            return true, moving
+        end
+    end
+    return false, moving
+end
+
+-- ══════════════════════════════════════
 -- INPUT REAL
 -- Tool:Activate() só dispara o evento LOCAL — o servidor não recebe o clique.
--- No CELULAR o clique vai como TOQUE (SendTouchEvent): evento de mouse faz o
--- Roblox trocar pros controles de teclado/mouse e o analógico para de valer.
--- O toque cai num ponto à direita da tela (fora da janela do script, longe do
--- analógico e do botão de pulo). No PC usa mouse. Activate só como último recurso.
+-- No CELULAR o clique vai como TOQUE (SendTouchEvent) e NUNCA cai pro mouse:
+-- evento de mouse faz o Roblox trocar pros controles de teclado/mouse e o
+-- analógico para de valer. O toque cai num ponto à direita da tela (fora da
+-- janela do script, longe do analógico e do botão de pulo). No PC usa mouse.
+-- Activate só como último recurso.
 -- ══════════════════════════════════════
 local TOUCH_ID  = 9
 local heldVia   = nil   -- "touch" | "mouse" enquanto o botão está apertado
@@ -424,9 +453,14 @@ end
 local function mouseButton(down)
     if down then
         heldSince = os.clock()
-        if cfg.input.touch and sendTouch(true) then
-            heldVia = "touch"
-            return true
+        if cfg.input.touch then
+            if sendTouch(true) then
+                heldVia = "touch"
+                return true
+            end
+            if UserInputService.TouchEnabled then
+                return false   -- celular: nunca cai pro mouse (trava o analógico)
+            end
         end
         heldVia = "mouse"
         return sendMouse(true)
@@ -465,64 +499,36 @@ end
 
 -- ══════════════════════════════════════
 -- STUNSTICK TRIGGERBOT
--- Ativa sozinho: stick equipado + Rake no range. Não precisa clicar.
--- Mira com antecipação por ping e só bate com a mira fechada (aimTolerance).
--- A câmera só fica travada na janela do golpe; durante o cooldown ela volta
--- pra você, então dá pra andar/fugir.
+-- Triggerbot de verdade: NÃO mira. Você aponta a câmera pro Rake e, com o stick
+-- equipado e o Rake no range, ele bate por você. Não mexe na câmera nem no
+-- personagem, então não atrapalha o movimento. De perto o cone de acerto é maior
+-- (o Rake ocupa mais da tela); de longe fica mais apertado.
 -- ══════════════════════════════════════
-local stickCD    = false
-local stickSince = nil
-local lastSwing  = 0
+local stickCD = false
 
-local function tryStick(tool, rake, rakeHRP, charHRP, dt)
+local function tryStick(tool, rakeHRP, charHRP)
     local c = cfg.stick
-    if not c.enabled then
-        stickSince = nil
-        return
-    end
+    if not c.enabled or stickCD then return end
 
     local d = distTo(charHRP, rakeHRP)
-    if d > c.range then
-        stickSince = nil
-        return
-    end
+    if d > c.range then return end
 
-    local now = os.clock()
+    -- só bate se VOCÊ está mirando no Rake (câmera apontada pra ele)
+    local cone = math.clamp(math.deg(math.atan(c.hitRadius / math.max(d, 1))), c.minCone, c.maxCone)
+    if aimError(rakeHRP.Position) > cone then return end
 
-    -- fora da janela do golpe: não mexe na câmera nem no personagem
-    local engaged = (not stickCD) or (now - lastSwing) < (c.holdAfter + c.maxDelay)
-    if not engaged then
-        stickSince = nil
-        return
-    end
-    stickSince = stickSince or now
-
-    local aimPos = getTargetPoint(rake, rakeHRP, c)
-    if c.aim then aimAt(aimPos, c.smooth, dt) end
-    if c.face then faceTarget(charHRP, aimPos) end
-
-    if stickCD then return end
-
-    local err   = aimError(aimPos)
-    local aimed = (not c.aim)
-        or err <= c.aimTolerance
-        or ((now - stickSince) >= c.aimTimeout and err <= c.aimGiveUp)
-    if not aimed then return end
-
-    stickCD   = true
-    lastSwing = now
-
+    stickCD = true
     local delay = c.minDelay + math.random() * (c.maxDelay - c.minDelay)
     task.delay(delay, function()
-        if alive and tool.Parent == lp.Character then
-            if c.face and rakeHRP.Parent and charHRP.Parent then
-                faceTarget(charHRP, getTargetPoint(rake, rakeHRP, c))
-            end
+        -- reconfere na hora do golpe: se você virou pra outro lado ou o Rake saiu, não bate
+        if alive and tool.Parent == lp.Character
+            and rakeHRP.Parent and charHRP.Parent
+            and distTo(charHRP, rakeHRP) <= c.range + 2
+            and aimError(rakeHRP.Position) <= cone * 1.5 then
             clickOnce(tool)
         end
         task.wait(c.cooldown)
-        stickCD    = false
-        stickSince = nil
+        stickCD = false
     end)
 end
 
@@ -531,7 +537,7 @@ end
 -- Ativa sozinho: UV equipada + Rake no range. Só segurar o item.
 -- Mira na cabeça (um pouco acima) e segura o toque/botão enquanto o Rake está
 -- no range; solta ao sair. Se a luz da UV desligar (superaquecimento), solta e
--- aperta de novo a cada `retry` s.
+-- aperta de novo a cada `retry` s. A mira cede quando você assume (ver acima).
 -- ══════════════════════════════════════
 local uvHeld      = false
 local uvHeldSince = 0
@@ -550,7 +556,7 @@ local function uvRelease(tool)
     toolUp(tool)
 end
 
-local function tryUV(tool, rake, rakeHRP, charHRP, dt)
+local function tryUV(tool, rake, rakeHRP, charHRP, dt, hum)
     local c = cfg.uv
     if not c.enabled then
         uvRelease(tool)
@@ -563,9 +569,12 @@ local function tryUV(tool, rake, rakeHRP, charHRP, dt)
         return
     end
 
-    local aimPos = getTargetPoint(rake, rakeHRP, c)
-    aimAt(aimPos, c.smooth, dt)
-    if c.face then faceTarget(charHRP, aimPos) end
+    local yielded, moving = steering(charHRP, rakeHRP, hum)
+    if not yielded then
+        local aimPos = getTargetPoint(rake, rakeHRP, c)
+        aimAt(aimPos, c.smooth, dt)
+        if c.face and not moving then faceTarget(charHRP, aimPos) end
+    end
 
     local now = os.clock()
     if not uvHeld then
@@ -598,6 +607,7 @@ end
 -- LOOP PRINCIPAL
 -- ══════════════════════════════════════
 local debugPrinted = {}
+local baseWS, wsWarned = nil, {}
 
 bind(RunService.Heartbeat, function(dt)
     -- trava de segurança: botão/toque virtual nunca fica preso apertado
@@ -617,9 +627,24 @@ bind(RunService.Heartbeat, function(dt)
         return
     end
 
+    local tool = getEquippedTool()
+
+    -- diagnóstico: se o PRÓPRIO JOGO reduz sua velocidade ao usar o item, avisa
+    if hum then
+        local ws = hum.WalkSpeed
+        if not (uvHeld or stickCD) then
+            if ws > 0 then baseWS = ws end
+        elseif baseWS and ws < baseWS * 0.5 then
+            local nm = tool and tool.Name or "item"
+            if not wsWarned[nm] then
+                wsWarned[nm] = true
+                print(string.format("[VANTA] %s: o PRÓPRIO JOGO reduziu sua WalkSpeed ao usar (%.0f -> %.0f). Isso não vem do script.", nm, baseWS, ws))
+            end
+        end
+    end
+
     local rake, rakeHRP = getRake()
 
-    local tool = getEquippedTool()
     if tool and not debugPrinted[tool.Name] then
         debugPrinted[tool.Name] = true
         print("[VANTA] Tool equipada detectada: " .. tool.Name)
@@ -627,7 +652,6 @@ bind(RunService.Heartbeat, function(dt)
 
     if not rake or not rakeHRP or not tool then
         uvRelease(tool)
-        stickSince = nil
         return
     end
 
@@ -635,13 +659,11 @@ bind(RunService.Heartbeat, function(dt)
     local isUV    = matchesAny(tool.Name, UV_NAMES)
 
     if isStick then
-        tryStick(tool, rake, rakeHRP, charHRP, dt)
-    else
-        stickSince = nil
+        tryStick(tool, rakeHRP, charHRP)
     end
 
     if isUV then
-        tryUV(tool, rake, rakeHRP, charHRP, dt)
+        tryUV(tool, rake, rakeHRP, charHRP, dt, hum)
     else
         uvRelease(tool)   -- trocou de item: ao voltar pra UV ela ativa de novo
     end
@@ -1811,9 +1833,9 @@ makeToggle(pages["Combate"], "UV Triggerbot", 40,
     function() return cfg.uv.enabled end,
     function(v) cfg.uv.enabled = v end)
 
-makeLabel(pages["Combate"], "Segure o item perto do Rake: liga e mira sozinho. Sem clicar.", 86, 32)
+makeLabel(pages["Combate"], "Stick: você mira, ele bate (sem mira automática). UV: liga e mira sozinha ao segurar. Mexer na câmera ou fugir solta a mira.", 86, 44)
 
-makeChip(pages["Combate"], "Clique por toque (mobile)", 0, 124, 190,
+makeChip(pages["Combate"], "Clique por toque (mobile)", 0, 136, 190,
     function() return cfg.input.touch end,
     function(v) cfg.input.touch = v end)
 
@@ -1907,7 +1929,8 @@ toolLbl.BackgroundTransparency = 1
 toolLbl.Text                   = "Item: nenhum"
 toolLbl.TextColor3             = Color3.fromRGB(150, 140, 185)
 toolLbl.Font                   = Enum.Font.Gotham
-toolLbl.TextSize               = 11
+toolLbl.TextSize               = 10
+toolLbl.TextTruncate           = Enum.TextTruncate.AtEnd
 
 local dragging, dragInput, dragStart, startPos
 
@@ -1993,6 +2016,7 @@ task.spawn(function()
         local _, rhrp = getRake()
         local char    = lp.Character
         local chrp    = char and char:FindFirstChild("HumanoidRootPart")
+        local hum     = char and char:FindFirstChildOfClass("Humanoid")
         if rhrp and chrp then
             local d   = (rhrp.Position - chrp.Position).Magnitude
             local col = d < 12 and Color3.fromRGB(255, 70, 70)
@@ -2005,14 +2029,18 @@ task.spawn(function()
             statusLbl.Text       = "Rake: não encontrado"
         end
 
+        -- linha de diagnóstico: item -> papel | modo de clique | WalkSpeed atual
         local tool = getEquippedTool()
+        local inpMode = cfg.input.touch and "toque" or "mouse"
+        local ws      = hum and math.floor(hum.WalkSpeed + 0.5) or 0
+        local slow    = next(wsWarned) and " | JOGO LENTO" or ""
         if tool then
             local role = matchesAny(tool.Name, STICK_NAMES) and "STICK"
                       or matchesAny(tool.Name, UV_NAMES)    and "UV"
                       or "ignorado"
-            toolLbl.Text = "Item: " .. tool.Name .. " -> " .. role
+            toolLbl.Text = tool.Name .. " -> " .. role .. " | " .. inpMode .. " | WS " .. ws .. slow
         else
-            toolLbl.Text = "Item: nenhum"
+            toolLbl.Text = "sem item | " .. inpMode .. " | WS " .. ws .. slow
         end
         task.wait(0.4)
     end
