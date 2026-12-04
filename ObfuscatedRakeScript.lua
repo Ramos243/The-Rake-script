@@ -1,6 +1,6 @@
 -- ╔══════════════════════════════════════════════════════╗
 -- ║         VANTA SUITE — The Rake Remastered            ║
--- ║  Combate · Lootbox · Scrap · Extra · ESP · Log       ║
+-- ║  Combate · Lootbox · Scrap · Extra · Trap · ESP · Log ║
 -- ╚══════════════════════════════════════════════════════╝
 
 local Players                = game:GetService("Players")
@@ -57,33 +57,47 @@ pcall(function() vim = game:GetService("VirtualInputManager") end)
 -- ══════════════════════════════════════
 local cfg = {
     input = {                  -- como o clique é enviado
-        touch = UserInputService.TouchEnabled,   -- celular: clique SEMPRE por toque
+        touch = UserInputService.TouchEnabled,   -- celular: toque. PC: mouse. (botão na aba Combate troca)
     },
     yield = {                  -- o script larga a câmera/personagem quando VOCÊ assume
         camera = 0.35,         -- s sem mirar depois de você arrastar a câmera
         flee   = true,         -- se você anda pra longe do Rake, solta a mira
     },
+    tp = {                     -- "teleporte" SEM pulo: desliza em velocidade limitada (anti-cheat de
+        speed  = 55,           -- teleporte olha deslocamento por tempo). studs/s — suba/desça se precisar
+        noclip = true,         -- atravessa paredes só durante o deslize
+    },
+    afk = {
+        enabled = false,       -- sobe e fica parado no alto, onde o Rake não alcança
+        height  = 250,         -- studs acima de onde você está
+        speed   = 60,          -- studs/s da subida/descida
+    },
     stick = {                  -- TRIGGERBOT: você mira, ele bate. Não trava a câmera.
-        enabled     = true,    -- liga sozinho ao segurar o stick
-        preswing    = true,    -- técnica de high ping: bate ANTES do Rake chegar (ver strikeDistance)
-        reach       = 7,       -- studs: alcance do golpe (aprende sozinho entre reachMin e reachMax)
-        reachMin    = 5.5,
-        reachMax    = 9,
-        learn       = true,    -- ajusta o alcance conforme acerta/erra (ver stickResult)
-        approach    = 2.5,     -- studs: o pré-golpe só vale se agora ele já está a até reach+approach
-        faceOnSwing = true,    -- vira o corpo (só o giro) pro Rake na hora do golpe: golpe com o
-                               -- personagem olhando pra outro lado é o que mais gera "hit no ar"
-        faceFor     = 0.25,    -- s que o corpo fica virado (cobre ping + animação)
-        hitRadius   = 3.0,     -- studs: "tamanho" do Rake pra decidir se você está mirando nele
-        minCone     = 6,       -- graus: tolerância mínima da sua mira (de longe)
-        maxCone     = 25,      -- graus: tolerância máxima (de perto)
-        pingScale   = 1.0,     -- multiplicador do ping na previsão (1.0 = ping inteiro)
-        windup      = 0.10,    -- s entre o clique e o frame do golpe que machuca
-        extraLead   = 0.02,    -- s de folga extra
-        maxLead     = 0.3,     -- s: teto da antecipação
-        minDelay    = 0.0,     -- delay antes do swing (0 = o mais cedo possível)
-        maxDelay    = 0.02,
-        cooldown    = 0.6,     -- tempo entre swings
+        enabled      = true,   -- liga sozinho ao segurar o stick
+        strict       = true,   -- modo estrito (anti hit no ar): alcance real + linha de visão + mesma altura
+        strictMargin = 1.2,    -- studs: distância AGORA pode passar do alcance só até isso
+        maxDy        = 4,      -- studs: diferença de altura máxima (outro andar não acerta)
+        losCheck     = true,   -- parede entre vocês -> não bate
+        missStreak   = 2,      -- erros seguidos -> pausa + alcance menor + sem pré-golpe por 6s
+        missPause    = 1.5,    -- s de pausa depois da sequência de erros
+        preswing     = true,   -- técnica de high ping: bate ANTES do Rake chegar (ver strikeDistance)
+        reach        = 7,      -- studs: alcance do golpe (aprende sozinho entre reachMin e reachMax)
+        reachMin     = 5.5,
+        reachMax     = 9,
+        learn        = true,   -- ajusta o alcance conforme acerta/erra (ver stickResult)
+        approach     = 2.5,    -- studs: o pré-golpe só vale se agora ele já está a até reach+approach
+        faceOnSwing  = true,   -- vira o corpo (só o giro) pro Rake na hora do golpe
+        faceFor      = 0.25,   -- s que o corpo fica virado (cobre ping + animação)
+        hitRadius    = 3.0,    -- studs: "tamanho" do Rake pra decidir se você está mirando nele
+        minCone      = 6,      -- graus: tolerância mínima da sua mira (de longe)
+        maxCone      = 25,     -- graus: tolerância máxima (de perto)
+        pingScale    = 1.0,    -- multiplicador do ping na previsão (1.0 = ping inteiro)
+        windup       = 0.10,   -- s entre o clique e o frame do golpe que machuca
+        extraLead    = 0.02,   -- s de folga extra
+        maxLead      = 0.3,    -- s: teto da antecipação
+        minDelay     = 0.0,    -- delay antes do swing (0 = o mais cedo possível)
+        maxDelay     = 0.02,
+        cooldown     = 0.6,    -- tempo entre swings
     },
     uv = {
         enabled      = true,   -- liga sozinha ao segurar a UV perto do Rake
@@ -100,7 +114,7 @@ local cfg = {
     },
     stamina = {
         enabled = false,       -- stamina infinita (acha o valor/atributo/tabela da stamina)
-        useGc   = true,        -- último recurso: varre a memória (getgc), 1x por sessão
+        useGc   = true,        -- último recurso: varre a memória (getgc), 1x por vida
     },
     fall = {
         enabled     = true,    -- pouso suave: corta a velocidade de queda um instante antes do chão
@@ -108,6 +122,12 @@ local cfg = {
         landSpeed   = 16,      -- studs/s: velocidade de pouso
         lookAhead   = 0.14,    -- s de antecedência na checagem do chão
         blockRemote = false,   -- opcional: bloqueia remotes com "fall" no nome (precisa de hookmetamethod)
+    },
+    trap = {
+        auto      = false,     -- joga trap no Rake sozinho quando ele chega perto
+        range     = 30,        -- studs: distância do Rake pra o auto-trap
+        cooldown  = 5,         -- s entre traps no auto
+        nameMatch = { "trap" },-- nome do item de trap
     },
     tracker = {
         enabled   = false,     -- troca "Lost signal" pela distância real
@@ -127,7 +147,9 @@ local cfg = {
     supply = {
         esp         = false,
         strong      = { "supply", "airdrop", "lootbox", "loot box" },
-        weak        = { "crate" },  -- só conta se tiver prompt/clique (ou surgir em runtime)
+        weak        = { "crate" },
+        -- nomes que NUNCA são a lootbox (marcadores, spawns, lojas, cenário da caverna)
+        exclude     = { "spawn", "point", "marker", "zone", "region", "trigger", "shop", "vendor", "store", "merchant", "stock", "cave" },
         color       = Color3.fromRGB(80, 200, 255),
         lootRadius  = 30,      -- pegou item a até X studs da caixa -> caixa sai do ESP
         landedAfter = 0.4,     -- s parada = caixa pousou
@@ -140,23 +162,23 @@ local cfg = {
     },
     sniper = {                 -- pega o item que você quer NO INSTANTE em que ele aparece
         enabled     = false,
-        mode        = "stay",  -- "stay" só reage (sem mover você) | "tp" teleporta até a lootbox | "walk" anda
+        mode        = "stay",  -- "stay" só reage (sem mover você) | "glide" desliza até a lootbox | "walk" anda
         groundRange = 40,      -- studs: item que cai no chão só é pego se estiver até aqui
-        rakeSafe    = 40,      -- studs: tp/walk não vão se o Rake estiver mais perto da lootbox que isso
+        rakeSafe    = 40,      -- studs: glide/walk não vão se o Rake estiver mais perto da lootbox que isso
         maxTime     = 10,      -- s tentando uma mesma lootbox
-        returnAfter = 6,       -- s depois de chegar: volta ao ponto de origem (tp/walk)
+        returnAfter = 6,       -- s depois de chegar: volta ao ponto de origem (glide/walk)
         items       = { uv = true, stick = true, vest = false, tracker = false, aid = false, vit = false },
     },
     farm = {                   -- coleta scraps (scrap -> pontos no Shop)
         enabled        = false,
-        mode           = "pull", -- "pull" traz tudo sem mover | "tp" teleporta até cada um | "walk" anda
+        mode           = "pull", -- "pull" toca de onde você está (não move nada) | "glide" desliza até cada um | "walk" anda
         includeFlare   = true,   -- inclui a flare gun
         batch          = 2,      -- pull: quantos por rodada (0,5s)
-        dwell          = 0.35,   -- tp/walk: s parado em cima de cada scrap
+        dwell          = 0.35,   -- glide/walk: s parado em cima de cada scrap
         rakeSafe       = 45,     -- studs: não vai atrás de scrap perto do Rake
         pauseNearRake  = 60,     -- studs: se o Rake chegar nisso, para e volta
         skipFor        = 90,     -- s: ignora scrap que não deu pra coletar
-        returnWhenDone = true,   -- volta ao ponto inicial quando acabar (tp/walk)
+        returnWhenDone = true,   -- volta ao ponto inicial quando acabar (glide/walk)
     },
 }
 
@@ -327,9 +349,15 @@ local function faceTarget(charHRP, aimPos)
 end
 
 -- ══════════════════════════════════════
--- MOVIMENTO (andar até algo)
--- PathfindingService + Humanoid:MoveTo, na velocidade normal. Para se o Rake chegar
--- perto, se você assumir o analógico ou se ficar preso. Uma coisa andando por vez.
+-- MOVIMENTO (andar / deslizar até algo)
+-- walkTo: PathfindingService + Humanoid:MoveTo, na velocidade normal.
+-- glideTo: "teleporte" sem pulo — move o personagem em velocidade LIMITADA (cfg.tp.speed),
+--   frame a frame, em linha reta (com noclip só durante o deslize). Teleporte instantâneo
+--   é o que o anti-cheat pega (deslocamento enorme em um tick); aqui o deslocamento por
+--   segundo fica baixo. Não sei o limite do anti-cheat desse jogo: se ainda der flag,
+--   baixe cfg.tp.speed.
+-- Os dois param se o Rake chegar perto, se você mexer no analógico ou se travar.
+-- Uma coisa se movendo por vez (moveOwner).
 -- ══════════════════════════════════════
 local moveOwner = nil
 
@@ -432,6 +460,121 @@ local function walkTo(owner, target, stopDist, timeout, abortFn, rakeSafe)
     return ok, false
 end
 
+-- retorna: chegou?, ocupado?
+local function glideTo(owner, target, speed, abortFn, rakeSafe)
+    if moveOwner and moveOwner ~= owner then return false, true end
+
+    local ch  = lp.Character
+    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum or hum.Health <= 0 then return false, false end
+
+    moveOwner = owner
+
+    local restore = {}
+    if cfg.tp.noclip then
+        for _, p in ipairs(ch:GetDescendants()) do
+            if p:IsA("BasePart") and p.CanCollide then
+                restore[#restore + 1] = p
+                p.CanCollide = false
+            end
+        end
+    end
+
+    local function finish(ok)
+        for _, p in ipairs(restore) do
+            if p.Parent then p.CanCollide = true end
+        end
+        pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
+        moveOwner = nil
+        return ok, false
+    end
+
+    local t0, overrideSince = os.clock(), nil
+    while true do
+        if not alive or hum.Health <= 0 or not hrp.Parent then return finish(false) end
+        if abortFn and abortFn() then return finish(false) end
+        if os.clock() - t0 > 90 then return finish(false) end
+        if rakeSafe then
+            local _, rh = getRake()
+            if rh and (rh.Position - hrp.Position).Magnitude < rakeSafe then return finish(false) end
+        end
+
+        local pos  = hrp.Position
+        local to   = target - pos
+        local dist = to.Magnitude
+        if dist <= 1.5 then return finish(true) end
+
+        -- você mexeu no analógico: solta o controle
+        if hum.MoveDirection.Magnitude > 0.1 then
+            overrideSince = overrideSince or os.clock()
+            if os.clock() - overrideSince > 0.4 then return finish(false) end
+        else
+            overrideSince = nil
+        end
+
+        local dt   = RunService.Heartbeat:Wait()
+        local step = math.min(speed * dt, dist)
+        local rot  = hrp.CFrame - hrp.CFrame.Position
+        hrp.CFrame = CFrame.new(pos + to.Unit * step) * rot
+        hrp.AssemblyLinearVelocity = Vector3.zero
+    end
+end
+
+-- ══════════════════════════════════════
+-- MODO AFK
+-- Desliza pra cima (cfg.afk.height studs) em velocidade limitada e FICA PARADO lá
+-- (HumanoidRootPart ancorado), onde o Rake não alcança. Ao desligar, desce do mesmo
+-- jeito e solta. Fica ligado após morrer: sobe de novo no respawn.
+-- ══════════════════════════════════════
+local afk = { active = false, busy = false, origin = nil }
+local afkRefresh   -- atualiza o botão da janela (definido na GUI)
+
+local function afkLoopStep()
+    local ch  = lp.Character
+    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum or hum.Health <= 0 then
+        afk.active, afk.origin = false, nil
+        return
+    end
+    if afk.busy then return end
+
+    if cfg.afk.enabled and not afk.active then
+        afk.busy   = true
+        afk.origin = hrp.Position
+        log("AFK: subindo...")
+        local ok = glideTo("afk", hrp.Position + Vector3.new(0, cfg.afk.height, 0), cfg.afk.speed,
+            function() return not cfg.afk.enabled end, nil)
+        local ch2  = lp.Character
+        local hrp2 = ch2 and ch2:FindFirstChild("HumanoidRootPart")
+        if ok and cfg.afk.enabled and hrp2 then
+            hrp2.Anchored = true
+            afk.active    = true
+            log("AFK: no alto e parado.")
+        elseif cfg.afk.enabled then
+            cfg.afk.enabled = false   -- você mexeu no analógico durante a subida: cancela
+            if afkRefresh then afkRefresh() end
+            log("AFK cancelado.")
+        end
+        afk.busy = false
+
+    elseif not cfg.afk.enabled and (afk.active or afk.origin) then
+        afk.busy = true
+        if afk.active then
+            hrp.Anchored = false
+            afk.active   = false
+        end
+        local o = afk.origin
+        afk.origin = nil
+        if o then
+            log("AFK: descendo...")
+            glideTo("afk", o + Vector3.new(0, 3, 0), cfg.afk.speed, nil, nil)
+        end
+        afk.busy = false
+    end
+end
+
 -- ══════════════════════════════════════
 -- PRIORIDADE DO JOGADOR
 -- A mira da UV larga a câmera e o personagem quando VOCÊ assume:
@@ -464,21 +607,39 @@ local function steering(charHRP, rakeHRP, hum)
 end
 
 -- ══════════════════════════════════════
--- INPUT REAL
+-- INPUT REAL (celular e PC)
 -- Tool:Activate() só dispara o evento LOCAL — o servidor não recebe o clique.
--- No CELULAR o clique vai como TOQUE (SendTouchEvent) e NUNCA cai pro mouse:
--- evento de mouse faz o Roblox trocar pros controles de teclado/mouse e o
--- analógico para de valer. O toque cai num ponto à direita da tela (fora da
--- janela do script, longe do analógico e do botão de pulo). No PC usa mouse.
+-- CELULAR (cfg.input.touch): o clique vai como TOQUE (SendTouchEvent) e NUNCA cai pro
+--   mouse: evento de mouse faz o Roblox trocar pros controles de teclado/mouse e o
+--   analógico para de valer. O toque cai à direita da tela, longe do analógico e do pulo.
+-- PC: mouse (VirtualInputManager ou mouse1press do executor).
+-- O ponto do clique desvia da janela do script se ela estiver no caminho.
 -- Activate só como último recurso.
 -- ══════════════════════════════════════
 local TOUCH_ID  = 9
 local heldVia   = nil   -- "touch" | "mouse" enquanto o botão está apertado
 local heldSince = 0
 
+local function clearOfWindow(x, y)
+    if win and win.Visible then
+        local p, s = win.AbsolutePosition, win.AbsoluteSize
+        if x >= p.X - 8 and x <= p.X + s.X + 8 and y >= p.Y - 8 and y <= p.Y + s.Y + 8 then
+            local vs = camera.ViewportSize
+            if p.X + s.X + 40 < vs.X then
+                x = math.floor(p.X + s.X + 30)
+            elseif p.X - 40 > 0 then
+                x = math.floor(p.X - 30)
+            else
+                y = math.floor(math.min(vs.Y - 20, p.Y + s.Y + 30))
+            end
+        end
+    end
+    return x, y
+end
+
 local function viewPoint(fx, fy)
     local vs = camera.ViewportSize
-    return math.floor(vs.X * fx), math.floor(vs.Y * fy)
+    return clearOfWindow(math.floor(vs.X * fx), math.floor(vs.Y * fy))
 end
 
 local function sendTouch(down)
@@ -490,7 +651,7 @@ local function sendTouch(down)
 end
 
 local function sendMouse(down)
-    local x, y = viewPoint(0.5, 0.5)
+    local x, y = viewPoint(0.5, 0.55)
     if vim then
         local ok = pcall(function()
             vim:SendMouseButtonEvent(x, y, 0, down, game, 0)
@@ -575,13 +736,17 @@ end
 -- Você aponta a câmera pro Rake e, com o stick equipado e o Rake no alcance, ele
 -- bate por você. NÃO trava a câmera.
 --
--- Contra "hit no ar":
+-- Contra "hit no ar" (modo estrito, padrão):
 --  • alcance REAL curto (7 studs) que se ajusta sozinho: acertou -> pode subir, errou ->
 --    desce (stickResult); o acerto é detectado por queda de vida do Rake ou por ele
 --    parar de repente (stun).
+--  • distância AGORA também tem que estar perto (reach + strictMargin), não só a prevista.
+--  • mesma altura (maxDy) e sem parede no meio (linha de visão).
 --  • pré-golpe só quando o Rake está VINDO na sua direção e já perto (approach).
---  • o corpo vira pro Rake no instante do golpe (faceOnSwing): na terceira pessoa o
---    personagem costuma olhar pra outro lado e o golpe sai no ar.
+--  • o corpo vira pro Rake no instante do golpe (faceOnSwing).
+--  • 2 erros seguidos: pausa de 1,5s, alcance menor e sem pré-golpe por 6s.
+-- Não existe garantia de 0 golpes no ar (o servidor decide o acerto); isso reduz ao
+-- máximo e se corrige sozinho. A aba Log mostra acertos/erros.
 --
 -- Técnica de HIGH PING (preswing): o servidor avalia o golpe quando o clique chega
 -- lá, ~ping depois, e o dano só sai ~windup depois do clique. O script prevê onde o
@@ -589,16 +754,30 @@ end
 -- alcance. Ajuste fino: pingScale (bate tarde -> suba; cedo demais -> desça), windup
 -- e maxLead.
 -- ══════════════════════════════════════
-local stickCD        = false
-local stickFaceUntil = 0
-local stickPending   = nil
-local stickStats     = { hit = 0, miss = 0 }
+local stickCD          = false
+local stickFaceUntil   = 0
+local stickPending     = nil
+local stickStats       = { hit = 0, miss = 0 }
+local stickStreak      = 0
+local stickPauseUntil  = 0
+local preswingOffUntil = 0
+
+local losParams = RaycastParams.new()
+losParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function hasLineOfSight(charHRP, rakeHRP)
+    losParams.FilterDescendantsInstances = { lp.Character, rakeHRP.Parent }
+    local origin = charHRP.Position + Vector3.new(0, 1.5, 0)
+    return workspace:Raycast(origin, rakeHRP.Position - origin, losParams) == nil
+end
 
 -- retorna: menor entre a distância agora e a prevista no momento do hit, e a distância agora
 local function strikeDistance(rakeHRP, charHRP)
     local c    = cfg.stick
     local dNow = distTo(charHRP, rakeHRP)
-    if not c.preswing or dNow > c.reach + c.approach then return dNow, dNow end
+    if not c.preswing or os.clock() < preswingOffUntil or dNow > c.reach + c.approach then
+        return dNow, dNow
+    end
 
     local rv   = rakeVelocity(rakeHRP)
     local toMe = charHRP.Position - rakeHRP.Position
@@ -625,11 +804,20 @@ local function stickResult(now, rakeHRP)
     if hit then
         stickPending = nil
         stickStats.hit += 1
+        stickStreak = 0
         if c.learn then c.reach = math.min(c.reachMax, math.max(c.reach, p.d + 0.3)) end
     elseif age > 1.0 then
         stickPending = nil
         stickStats.miss += 1
+        stickStreak += 1
         if c.learn then c.reach = math.max(c.reachMin, c.reach - 0.4) end
+        if stickStreak >= c.missStreak then
+            stickStreak      = 0
+            stickPauseUntil  = now + c.missPause
+            preswingOffUntil = now + 6
+            if c.learn then c.reach = math.max(c.reachMin, c.reach - 0.5) end
+            log(string.format("Stick: %d erros seguidos, pausa e alcance %.1f.", c.missStreak, c.reach))
+        end
     else
         return
     end
@@ -651,10 +839,16 @@ local function tryStick(tool, rakeHRP, charHRP)
     end
 
     stickResult(now, rakeHRP)
-    if stickCD then return end
+    if stickCD or now < stickPauseUntil then return end
 
-    local dEff = strikeDistance(rakeHRP, charHRP)
+    local dEff, dNow = strikeDistance(rakeHRP, charHRP)
     if dEff > c.reach then return end
+
+    if c.strict then
+        if dNow > c.reach + c.strictMargin then return end
+        if math.abs(rakeHRP.Position.Y - charHRP.Position.Y) > c.maxDy then return end
+        if c.losCheck and not hasLineOfSight(charHRP, rakeHRP) then return end
+    end
 
     -- só bate se VOCÊ está mirando no Rake (câmera apontada pra ele)
     local cone = math.clamp(math.deg(math.atan(c.hitRadius / math.max(dEff, 1))), c.minCone, c.maxCone)
@@ -667,8 +861,10 @@ local function tryStick(tool, rakeHRP, charHRP)
     task.delay(delay, function()
         -- reconfere na hora do golpe: se você virou pra outro lado ou o Rake saiu, não bate
         if alive and tool.Parent == lp.Character and rakeHRP.Parent and charHRP.Parent then
-            local d2 = strikeDistance(rakeHRP, charHRP)
-            if d2 <= c.reach + 1 and aimError(rakeHRP.Position) <= cone * 1.5 then
+            local d2, d2now = strikeDistance(rakeHRP, charHRP)
+            local ok = d2 <= c.reach + 1 and aimError(rakeHRP.Position) <= cone * 1.5
+            if ok and c.strict and d2now > c.reach + c.strictMargin + 1 then ok = false end
+            if ok then
                 if c.faceOnSwing then
                     faceTarget(charHRP, rakeHRP.Position + rakeVelocity(rakeHRP) * 0.1)
                 end
@@ -690,16 +886,16 @@ end
 -- ══════════════════════════════════════
 -- UV TRIGGERBOT
 -- Ativa sozinho: UV equipada + Rake no alcance. Só segurar o item.
--- Mira na cabeça (um pouco acima). O problema de "mirava mas não ligava": segurar o
--- toque na tela NÃO liga a UV no celular (o Tool.Activated do toque dispara no soltar).
--- Agora a UV é ligada por um destes métodos, e o script CONFERE se a luz acendeu:
+-- Mira na cabeça (um pouco acima). Segurar o toque na tela pode NÃO ligar a UV no
+-- celular, então a UV é ligada por um destes métodos e o script CONFERE se a luz acendeu:
 --   tap      toque rápido (liga/desliga a cada toque)
 --   hold     toque segurado
 --   fire     dispara direto os eventos Activated/Deactivated do item
 --   activate Tool:Activate()
 -- No modo "auto" testa um por um (2 tentativas cada) até a luz ligar, grava o que
 -- funcionou e usa sempre; se a luz apagar (superaquecimento) liga de novo. Pra desligar
--- ao sair do alcance usa o mesmo método. A aba Log mostra o método que ligou.
+-- ao sair do alcance usa o mesmo método. A aba Log mostra o método que ligou e, ao
+-- equipar o item, a estrutura dele (diagnóstico).
 -- ══════════════════════════════════════
 local uvHeld     = false   -- quero a UV ligada (em alcance)
 local uvState    = { idx = 1, attempts = 0, confirmed = false, lastAct = 0, assumedOn = false }
@@ -805,6 +1001,25 @@ local function uvStop(tool)
     if tool and matchesAny(tool.Name, UV_NAMES) then uvRelease(tool) else uvAbandon() end
 end
 
+-- diagnóstico do item equipado: o que tem dentro (scripts, remotes, luzes...) -> Log
+local function diagTool(tool)
+    log("Item: " .. tool.Name .. " (" .. tool.ClassName .. ")")
+    local n = 0
+    for _, d in ipairs(tool:GetDescendants()) do
+        if d:IsA("LuaSourceContainer") or d:IsA("RemoteEvent") or d:IsA("RemoteFunction")
+            or d:IsA("BindableEvent") or d:IsA("Light") or d:IsA("Beam")
+            or d:IsA("ParticleEmitter") or d:IsA("Sound") then
+            n += 1
+            if n <= 12 then log("  " .. d.ClassName .. ": " .. d.Name) end
+        end
+    end
+    local attrs = {}
+    for k, v in pairs(tool:GetAttributes()) do attrs[#attrs + 1] = k .. "=" .. tostring(v) end
+    if #attrs > 0 then log("  atributos: " .. table.concat(attrs, ", ")) end
+    local lit = uvLightOn(tool)
+    log("  luz: " .. (lit == nil and "nenhuma achada" or (lit and "ligada" or "desligada")))
+end
+
 local function tryUV(tool, rake, rakeHRP, charHRP, dt, hum)
     local c = cfg.uv
     if not c.enabled then
@@ -876,11 +1091,37 @@ end
 -- Acha a stamina de 3 jeitos (nessa ordem): NumberValue/IntValue com "stamina" no
 -- nome (player, personagem, PlayerGui, ReplicatedStorage), atributo com "stamina"
 -- (player/personagem/humanoid) e, se nada disso existir, tabela com campo "Stamina"
--- na memória (getgc, 1x por sessão — pode engasgar 1-2s). Depois segura o valor no
--- máximo visto. Se o servidor controla a stamina de verdade, isso não tem como
--- funcionar — a aba Log diz o que foi achado.
+-- na memória (getgc, 1x por vida — pode engasgar 1-2s). Segura o valor no máximo visto:
+-- (1) na hora que o jogo diminui (sinal de mudança), e (2) 3x por frame (Stepped,
+-- Heartbeat e RenderStepped). Ao respawnar procura de novo. Se o servidor controla a
+-- stamina de verdade, isso não tem como funcionar — a aba Log diz o que foi achado.
 -- ══════════════════════════════════════
 local stam = { refs = {}, scanning = false, lastScan = 0, gcDone = false }
+
+local function stamDrop(r)
+    if r.conn then
+        pcall(function() r.conn:Disconnect() end)
+        r.conn = nil
+    end
+end
+
+local function stamAttach(r)
+    if r.kind == "value" then
+        r.conn = r.obj:GetPropertyChangedSignal("Value"):Connect(function()
+            if not (alive and cfg.stamina.enabled) then return end
+            local cur = r.obj.Value
+            if cur >= r.max then r.max = cur else r.obj.Value = r.max end
+        end)
+    elseif r.kind == "attr" then
+        r.conn = r.obj:GetAttributeChangedSignal(r.key):Connect(function()
+            if not (alive and cfg.stamina.enabled) then return end
+            local cur = r.obj:GetAttribute(r.key)
+            if type(cur) == "number" then
+                if cur >= r.max then r.max = cur else r.obj:SetAttribute(r.key, r.max) end
+            end
+        end)
+    end
+end
 
 local function stamName(n)
     n = n:lower()
@@ -964,6 +1205,8 @@ local function scanStamina()
         end
     end
 
+    for _, r in ipairs(stam.refs) do stamDrop(r) end
+    for _, r in ipairs(found) do stamAttach(r) end
     stam.refs = found
     stam.scanning = false
     if #found == 0 then
@@ -1006,25 +1249,35 @@ local function staminaStep()
                 ok = false
             end
         end
-        if not ok then table.remove(stam.refs, i) end
+        if not ok then
+            stamDrop(r)
+            table.remove(stam.refs, i)
+        end
     end
-    if #stam.refs == 0 and not stam.scanning and os.clock() - stam.lastScan > 10 then
+    if #stam.refs == 0 and not stam.scanning and os.clock() - stam.lastScan > 3 then
         task.spawn(scanStamina)
     end
 end
 
+local function stamTick()
+    if cfg.stamina.enabled then pcall(staminaStep) end
+end
+bind(RunService.Stepped, stamTick)
+bind(RunService.RenderStepped, stamTick)
+
 bind(lp.CharacterAdded, function()
-    stam.refs = {}
+    for _, r in ipairs(stam.refs) do stamDrop(r) end
+    stam.refs     = {}
     stam.lastScan = 0
+    stam.gcDone   = false
+    afk.active, afk.origin = false, nil
 end)
 
 -- ══════════════════════════════════════
 -- SEM DANO DE QUEDA
 -- Pouso suave: quando você cai rápido (> minSpeed) e o chão está a menos de
 -- ~lookAhead s de distância, a velocidade vertical vira landSpeed. O dano de queda
--- da maioria dos jogos é medido pela velocidade no pouso, então some. Opcional:
--- bloquear remotes com "fall" no nome (precisa de hookmetamethod; o hook fica inerte
--- ao descarregar o script).
+-- da maioria dos jogos é medido pela velocidade no pouso, então some.
 -- ══════════════════════════════════════
 local fallRay = RaycastParams.new()
 fallRay.FilterType = Enum.RaycastFilterType.Exclude
@@ -1042,24 +1295,51 @@ local function fallStep(charHRP)
     end
 end
 
-local fallHooked = false
-local function installFallHook()
-    if fallHooked then return end
+-- ══════════════════════════════════════
+-- HOOK DE REMOTES + TRAP
+-- Um único hook de __namecall (precisa de hookmetamethod; fica inerte ao descarregar):
+--  • opcional: bloqueia remotes com "fall" no nome (dano de queda enviado pelo cliente)
+--  • aprendizado do trap: durante a janela de 12s grava as chamadas FireServer/InvokeServer
+--    que levam posição (Vector3/CFrame) — é a chamada que coloca o trap no mapa.
+-- "Trap no Rake" repete essa chamada trocando a posição pela do Rake (no chão). Sem remote
+-- aprendido, usa o plano B: mira nos pés do Rake e clica (só serve se o jogo usa a mira).
+-- ══════════════════════════════════════
+local learn = { active = false, untilT = 0, calls = {}, saved = nil }
+local hookInstalled = false
+
+local function installHook()
+    if hookInstalled then return true end
     if not (hookmetamethod and getnamecallmethod and newcclosure) then
-        log("Queda: esse executor não tem hookmetamethod; só o pouso suave está ativo.")
-        return
+        log("Hook: esse executor não tem hookmetamethod (bloqueio de queda e aprender trap indisponíveis).")
+        return false
     end
     local ok, err = pcall(function()
         local old
         old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-            if alive and cfg.fall.enabled and cfg.fall.blockRemote then
+            if alive then
+                -- só funções/índices aqui dentro: um :método() trocaria o namecall atual
                 local m = getnamecallmethod()
                 if (m == "FireServer" or m == "InvokeServer")
                     and typeof(self) == "Instance"
                     and not (checkcaller and checkcaller()) then
-                    -- string.* em vez de :método() pra não mexer no namecall atual
-                    if string.find(string.lower(self.Name), "fall", 1, true) then
+                    if cfg.fall.enabled and cfg.fall.blockRemote
+                        and string.find(string.lower(self.Name), "fall", 1, true) then
                         return nil
+                    end
+                    if learn.active and os.clock() < learn.untilT then
+                        local cn = self.ClassName
+                        if cn == "RemoteEvent" or cn == "RemoteFunction" then
+                            local args   = table.pack(...)
+                            local hasPos = false
+                            for i = 1, args.n do
+                                local t = typeof(args[i])
+                                if t == "Vector3" or t == "CFrame" then hasPos = true end
+                            end
+                            if hasPos then
+                                learn.calls[#learn.calls + 1] = { remote = self, method = m, args = args }
+                                if #learn.calls > 6 then table.remove(learn.calls, 1) end
+                            end
+                        end
                     end
                 end
             end
@@ -1067,11 +1347,109 @@ local function installFallHook()
         end))
     end)
     if ok then
-        fallHooked = true
-        log("Queda: bloqueio de remote 'fall' instalado.")
-    else
-        log("Queda: hook falhou (" .. tostring(err) .. ").")
+        hookInstalled = true
+        log("Hook instalado.")
+        return true
     end
+    log("Hook falhou: " .. tostring(err))
+    return false
+end
+
+local function startLearnTrap()
+    if not installHook() then return end
+    learn.calls  = {}
+    learn.active = true
+    learn.untilT = os.clock() + 12
+    log("Trap: aprendendo por 12s. Coloque UM trap agora, na mão.")
+    task.delay(12.2, function()
+        learn.active = false
+        local chosen
+        for _, c in ipairs(learn.calls) do
+            if string.find(string.lower(c.remote.Name), "trap", 1, true) then chosen = c end
+        end
+        chosen = chosen or learn.calls[#learn.calls]
+        if not chosen then
+            log("Trap: não capturei nenhuma chamada com posição. Tente de novo.")
+            return
+        end
+        learn.saved = chosen
+        local types = {}
+        for i = 1, chosen.args.n do types[#types + 1] = typeof(chosen.args[i]) end
+        log("Trap: aprendi " .. chosen.remote:GetFullName() .. " (" .. table.concat(types, ", ") .. ").")
+    end)
+end
+
+local function findTrapTool()
+    local function scan(c)
+        if not c then return nil end
+        for _, t in ipairs(c:GetChildren()) do
+            if t:IsA("Tool") and hasAny(t.Name:lower(), cfg.trap.nameMatch) then return t end
+        end
+        return nil
+    end
+    return scan(lp.Character) or scan(lp:FindFirstChild("Backpack"))
+end
+
+-- ponto no chão embaixo do Rake (um pouco à frente, pelo movimento dele)
+local function trapGroundPos()
+    local rake, rhrp = getRake()
+    if not rhrp then return nil end
+    local pos = rhrp.Position + rakeVelocity(rhrp) * 0.15
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { rake, lp.Character }
+    local hit = workspace:Raycast(pos + Vector3.new(0, 2, 0), Vector3.new(0, -25, 0), params)
+    return hit and hit.Position or (pos - Vector3.new(0, 3, 0))
+end
+
+local function trapOnRake()
+    local _, rhrp = getRake()
+    if not rhrp then
+        log("Trap: Rake não encontrado.")
+        return false
+    end
+    local ch   = lp.Character
+    local hum  = ch and ch:FindFirstChildOfClass("Humanoid")
+    local tool = findTrapTool()
+    if tool and hum and tool.Parent ~= ch then
+        pcall(function() hum:EquipTool(tool) end)
+        task.wait(0.15)
+    end
+    local g = trapGroundPos()
+    if not g then return false end
+
+    local saved = learn.saved
+    if saved and saved.remote.Parent then
+        local args = table.pack(table.unpack(saved.args, 1, saved.args.n))
+        for i = 1, args.n do
+            local a = args[i]
+            local t = typeof(a)
+            if t == "Vector3" then
+                args[i] = g
+            elseif t == "CFrame" then
+                args[i] = CFrame.new(g) * (a - a.Position)
+            end
+        end
+        local ok, err = pcall(function()
+            if saved.method == "InvokeServer" then
+                saved.remote:InvokeServer(table.unpack(args, 1, args.n))
+            else
+                saved.remote:FireServer(table.unpack(args, 1, args.n))
+            end
+        end)
+        log(ok and "Trap: enviei o trap pro Rake (remote aprendido)." or ("Trap: o remote falhou: " .. tostring(err)))
+        return ok
+    end
+
+    if not tool then
+        log("Trap: sem item de trap (nome com 'trap') e sem remote aprendido.")
+        return false
+    end
+    camera.CFrame = CFrame.lookAt(camera.CFrame.Position, g)
+    task.wait(0.05)
+    clickOnce(tool)
+    log("Trap: usei mira + clique (aprenda o remote pra posicionar exato).")
+    return true
 end
 
 -- ══════════════════════════════════════
@@ -1128,6 +1506,10 @@ bind(RunService.Heartbeat, function(dt)
     if tool and not debugPrinted[tool.Name] then
         debugPrinted[tool.Name] = true
         log("Tool equipada detectada: " .. tool.Name)
+        if matchesAny(tool.Name, UV_NAMES) or matchesAny(tool.Name, STICK_NAMES)
+            or hasAny(tool.Name:lower(), cfg.trap.nameMatch) then
+            task.spawn(diagTool, tool)
+        end
     end
 
     if not rake or not rakeHRP or not tool then
@@ -1314,6 +1696,25 @@ local function primaryPart(inst)
     return inst:FindFirstChildWhichIsA("BasePart", true)
 end
 
+-- a lootbox de verdade é VISÍVEL e de tamanho normal; marcadores/spawns invisíveis (como o
+-- "Lootbox 67 studs em cima da caverna") não passam
+local function visibleEnough(inst)
+    local part = primaryPart(inst)
+    if not part then return false end
+    local vis = part.Transparency < 0.9
+    if not vis and inst:IsA("Model") then
+        for _, d in ipairs(inst:GetDescendants()) do
+            if d:IsA("BasePart") and d.Transparency < 0.9 then
+                vis = true
+                break
+            end
+        end
+    end
+    if not vis then return false end
+    local mag = part.Size.Magnitude
+    return mag >= 1.5 and mag <= 40
+end
+
 local kinds = {}
 
 local function makeKind(def)
@@ -1448,6 +1849,8 @@ local senseKind = makeKind({
     end,
 })
 
+-- Lootbox: nome de caixa + visível + (tem prompt/clique OU é "strong" e apareceu agora).
+-- Antes qualquer coisa invisível com "supply" no nome virava ESP (o falso positivo da caverna).
 local supplyKind = makeKind({
     enabled = function() return cfg.supply.esp or cfg.open.enabled or cfg.sniper.enabled end,
     show    = function() return cfg.supply.esp end,
@@ -1455,15 +1858,18 @@ local supplyKind = makeKind({
     label   = "LOOTBOX",
     logAdd  = true,
     dead    = function(inst) return looted[inst] == true end,
+    valid   = visibleEnough,
     match   = function(inst, dynamic)
         if looted[inst] then return false end
         if not (inst:IsA("Model") or inst:IsA("BasePart")) then return false end
-        local n = inst.Name:lower()
-        if hasAny(n, cfg.supply.strong) then return true end
-        if hasAny(n, cfg.supply.weak) then
-            return hasInteractable(inst) or (dynamic and not workspace.StreamingEnabled)
-        end
-        return false
+        local n          = inst.Name:lower()
+        local strongName = hasAny(n, cfg.supply.strong)
+        local weakName   = hasAny(n, cfg.supply.weak)
+        if not (strongName or weakName) then return false end
+        if hasAny(n, cfg.supply.exclude) then return false end
+        if not visibleEnough(inst) then return false end
+        if hasInteractable(inst) then return true end
+        return (strongName and dynamic) and true or false
     end,
 })
 
@@ -1492,7 +1898,8 @@ local function tickKinds()
             for inst, e in pairs(K.items) do
                 if not inst:IsDescendantOf(workspace)
                     or (ch and inst:IsDescendantOf(ch))
-                    or (def.dead and def.dead(inst)) then
+                    or (def.dead and def.dead(inst))
+                    or (def.valid and not def.valid(inst)) then
                     K.remove(inst)
                 else
                     local part = primaryPart(inst)
@@ -1542,10 +1949,9 @@ end)
 -- LOOTBOX
 local crateState = setmetatable({}, { __mode = "k" })
 
--- viagem do sniper (modos tp/walk): de onde saiu, como, se está andando, quando terminou
+-- viagem do sniper (modos glide/walk): de onde saiu, como, se está andando, quando terminou
 local sniperOrigin   = nil   -- Vector3
-local sniperOriginCF = nil   -- CFrame
-local sniperMode     = "tp"
+local sniperMode     = "glide"
 local sniperTrip     = false
 local sniperDoneAt   = 0
 
@@ -1558,20 +1964,18 @@ local function markLooted(crate)
     supplyKind.remove(crate)
 end
 
--- volta ao ponto de origem (teleporte ou andando, conforme a ida)
+-- volta ao ponto de origem (deslizando ou andando, conforme a ida)
 local function sniperReturn()
     if not sniperOrigin or sniperTrip then return end
-    local o, ocf = sniperOrigin, sniperOriginCF
-    sniperOrigin, sniperOriginCF = nil, nil
-    if sniperMode == "tp" and ocf then
-        local ch = lp.Character
-        if ch and ch.Parent then pcall(function() ch:PivotTo(ocf) end) end
-        sniperDoneAt = os.clock()
-        return
-    end
-    sniperTrip = true
+    local o = sniperOrigin
+    sniperOrigin = nil
+    sniperTrip   = true
     task.spawn(function()
-        walkTo("sniper", o, 4, 40, nil, nil)
+        if sniperMode == "glide" then
+            glideTo("sniper", o + Vector3.new(0, 2, 0), cfg.tp.speed, nil, nil)
+        else
+            walkTo("sniper", o, 4, 40, nil, nil)
+        end
         sniperTrip   = false
         sniperDoneAt = os.clock()
     end)
@@ -1641,7 +2045,7 @@ local function interactableDist(d)
 end
 
 -- HoldDuration = 0 (instantâneo) sempre. Só dispara se você está no alcance do prompt
--- (ou cfg.open.reach, se você subir). `anyDist` ignora o alcance (modo "trazer").
+-- (ou cfg.open.reach, se você subir). `anyDist` ignora o alcance (modo "pull").
 local function fireInteractable(d, anyDist)
     if d:IsA("ProximityPrompt") then
         pcall(function()
@@ -1701,6 +2105,38 @@ local function isCratePrompt(p)
         a = a.Parent
     end
     return false
+end
+
+-- diagnóstico: todos os prompts/cliques até 80 studs de você -> Log (um toque, tira print)
+local function diagPrompts()
+    local ch = lp.Character
+    if not (ch and ch:FindFirstChild("HumanoidRootPart")) then return end
+    log("Diag: prompts/cliques até 80 studs de você...")
+    local list, n = {}, 0
+    for _, d in ipairs(workspace:GetDescendants()) do
+        n += 1
+        if n % 4000 == 0 then task.wait() end
+        if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
+            local dist = interactableDist(d)
+            if dist and dist <= 80 then list[#list + 1] = { d = d, dist = dist } end
+        end
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    if #list == 0 then
+        log("  nada perto (a lootbox abre por tecla ou tela?)")
+        return
+    end
+    for i = 1, math.min(#list, 8) do
+        local d  = list[i].d
+        local up = d.Parent
+        local path = up and up.Name or "?"
+        if up and up.Parent and up.Parent ~= workspace then path = up.Parent.Name .. "/" .. path end
+        local extra = ""
+        if d:IsA("ProximityPrompt") then
+            extra = string.format(" '%s'/'%s' hold=%.1f", d.ActionText, d.ObjectText, d.HoldDuration)
+        end
+        log(string.format("  %s %s %dst%s", d:IsA("ProximityPrompt") and "PP" or "CD", path, math.floor(list[i].dist), extra))
+    end
 end
 
 -- SNIPER por evento: item que você quer caiu no chão -> toca/aciona na hora, repetindo
@@ -1951,17 +2387,18 @@ local function dumpCrate(crate)
     end
 end
 
--- caminho por polling (prompts/Tools dentro da caixa) + movimento nos modos tp/walk
+-- caminho por polling (prompts/Tools dentro da caixa) + movimento nos modos glide/walk
 local function sniperAct(crate, part, dist, st, ch, sc)
     if not anySniperItem() then return end
     if st.gaveUp then return end
 
     local hrp = ch:FindFirstChild("HumanoidRootPart")
     if not hrp then return end
+    if afk.active or afk.busy then return end
     local now  = os.clock()
     local mode = cfg.sniper.mode
 
-    -- tp/walk: vai até a lootbox ("stay" não move você)
+    -- glide/walk: vai até a lootbox ("stay" não move você)
     if mode ~= "stay" and dist > 8 and not st.arrived then
         local _, rhrp = getRake()
         if rhrp and (rhrp.Position - part.Position).Magnitude < cfg.sniper.rakeSafe then
@@ -1973,43 +2410,33 @@ local function sniperAct(crate, part, dist, st, ch, sc)
         end
         st.rakeWarned = nil
 
-        if mode == "tp" then
-            if not sniperOrigin then
-                sniperOrigin   = hrp.Position
-                sniperOriginCF = hrp.CFrame
-            end
-            sniperMode   = "tp"
-            sniperDoneAt = now
-            pcall(function() ch:PivotTo(CFrame.new(part.Position + Vector3.new(0, 4, 0))) end)
-            st.arrived = true
-            log("Sniper: teleportei até a lootbox.")
-            return
-        end
-
-        -- walk
         if not st.walking and not sniperTrip and now >= (st.nextWalk or 0) then
             st.walking, st.nextWalk = true, now + 2
             sniperTrip   = true
-            sniperMode   = "walk"
+            sniperMode   = mode
             sniperDoneAt = now
             local setOrigin = false
             if not sniperOrigin then
-                sniperOrigin   = hrp.Position
-                sniperOriginCF = hrp.CFrame
-                setOrigin      = true
+                sniperOrigin = hrp.Position
+                setOrigin    = true
             end
             task.spawn(function()
-                local reached, busy = walkTo("sniper", part.Position, 6, 30,
-                    function()
-                        return cfg.sniper.mode ~= "walk" or not cfg.sniper.enabled
-                            or looted[crate] or not crate.Parent
-                    end,
-                    cfg.sniper.rakeSafe)
+                local function abort()
+                    return cfg.sniper.mode ~= mode or not cfg.sniper.enabled
+                        or looted[crate] or not crate.Parent
+                end
+                local reached, busy
+                if mode == "glide" then
+                    reached, busy = glideTo("sniper", part.Position + Vector3.new(0, 3, 0),
+                        cfg.tp.speed, abort, cfg.sniper.rakeSafe)
+                else
+                    reached, busy = walkTo("sniper", part.Position, 6, 30, abort, cfg.sniper.rakeSafe)
+                end
                 st.walking   = false
                 sniperTrip   = false
                 sniperDoneAt = os.clock()
                 if busy then
-                    if setOrigin then sniperOrigin, sniperOriginCF = nil, nil end
+                    if setOrigin then sniperOrigin = nil end
                 elseif reached then
                     st.arrived = true
                 else
@@ -2187,12 +2614,11 @@ end
 
 -- ══════════════════════════════════════
 -- AUTO SCRAP
--- "pull"  (padrão): coleta TUDO de onde você está, sem mover o personagem — toque
---         forçado (firetouchinterest) + prompts/cliques + puxa o objeto até você.
---         Poucos por vez (batch/0,5s) pra não parecer rajada.
--- "tp":   teleporta até cada scrap, coleta e volta ao ponto inicial no fim.
---         (teleporte repetido é o que o anti-cheat costuma flagar)
--- "walk": anda até cada scrap (o mais seguro, e o mais lento).
+-- "pull"  (padrão): toque forçado (firetouchinterest) + prompts/cliques de ONDE VOCÊ ESTÁ.
+--         Não move nem o personagem nem os scraps (mover o scrap até você era o que dava
+--         flag quando você passava em cima). Poucos por vez (batch/0,5s).
+-- "glide": desliza (velocidade limitada) até cada scrap, coleta e volta no fim.
+-- "walk":  anda até cada scrap (o mais seguro, e o mais lento).
 -- A flare gun entra junto se cfg.farm.includeFlare.
 -- ══════════════════════════════════════
 local farmSkip     = setmetatable({}, { __mode = "k" })
@@ -2212,28 +2638,20 @@ local function farmReturn()
     if not farmOriginCF then return end
     local cf = farmOriginCF
     farmOriginCF = nil
-    if cfg.farm.mode == "tp" then
-        local ch = lp.Character
-        if ch and ch.Parent then pcall(function() ch:PivotTo(cf) end) end
+    if cfg.farm.mode == "glide" then
+        glideTo("farm", cf.Position + Vector3.new(0, 2, 0), cfg.tp.speed, function() return afk.active end, nil)
     else
         walkTo("farm", cf.Position, 4, 45, nil, nil)
     end
 end
 
--- coleta um alvo: toque forçado em todas as partes + prompts/cliques + puxa até você
+-- coleta um alvo: toque forçado na parte principal + prompts/cliques (nada é movido)
 local function collectRemote(inst, part, hrp, anyDist)
     touchPart(hrp, part)
-    local n = 0
     for _, d in ipairs(inst:GetDescendants()) do
-        if d:IsA("BasePart") and d ~= part then
-            n += 1
-            if n <= 6 then touchPart(hrp, d) end
-        elseif d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
+        if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
             fireInteractable(d, anyDist)
         end
-    end
-    if anyDist then
-        pcall(function() part.CFrame = hrp.CFrame end)   -- ajuda quando a coleta é local
     end
 end
 
@@ -2259,7 +2677,7 @@ local function pickFarmTarget(chrp, rhrp, list, now)
     return best, bestPart
 end
 
--- modo pull: sem mover
+-- modo pull: sem mover nada
 local function pullStep(chrp)
     local now  = os.clock()
     local list = farmTargets()
@@ -2281,9 +2699,9 @@ local function pullStep(chrp)
     end
 end
 
--- modos tp / walk
+-- modos glide / walk
 local function moveStep(chrp, hum, ch)
-    if sniperOrigin or sniperTrip then return end
+    if sniperOrigin or sniperTrip or afk.active or afk.busy then return end
 
     local _, rhrp = getRake()
     if rhrp and (rhrp.Position - chrp.Position).Magnitude < cfg.farm.pauseNearRake then
@@ -2310,22 +2728,17 @@ local function moveStep(chrp, hum, ch)
 
     if not farmOriginCF then farmOriginCF = chrp.CFrame end
 
-    if cfg.farm.mode == "tp" then
-        pcall(function() ch:PivotTo(CFrame.new(bestPart.Position + Vector3.new(0, 3, 0))) end)
-        task.wait(0.08)
-        collectRemote(best, bestPart, chrp, false)
-        local t0 = os.clock()
-        while alive and cfg.farm.enabled and best.Parent and os.clock() - t0 < cfg.farm.dwell do
-            task.wait(0.05)
-        end
-        if best.Parent then farmSkip[best] = os.clock() + cfg.farm.skipFor end
-        return
+    local function abort()
+        return not (cfg.farm.enabled and best.Parent) or afk.active
     end
 
-    -- walk
-    local _, busy = walkTo("farm", bestPart.Position, 3, 20,
-        function() return not (cfg.farm.enabled and best.Parent) end,
-        cfg.farm.pauseNearRake)
+    local reached, busy
+    if cfg.farm.mode == "glide" then
+        reached, busy = glideTo("farm", bestPart.Position + Vector3.new(0, 2, 0),
+            cfg.tp.speed, abort, cfg.farm.pauseNearRake)
+    else
+        reached, busy = walkTo("farm", bestPart.Position, 3, 20, abort, cfg.farm.pauseNearRake)
+    end
     if busy then return end
 
     local ch2   = lp.Character
@@ -2362,11 +2775,19 @@ end
 -- UNLOAD
 unload = function()
     if not alive then return end
-    alive = false   -- walkTo, threads e o hook de remote param/ficam inertes sozinhos
+    alive = false   -- walkTo/glideTo, threads e o hook de remote param/ficam inertes sozinhos
+
+    -- solta o personagem se o AFK estava ativo
+    pcall(function()
+        local hrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+        if hrp and afk.active then hrp.Anchored = false end
+    end)
+    afk.active = false
 
     uvStop(getEquippedTool())
     if heldVia then mouseButton(false) end
 
+    for _, r in ipairs(stam.refs) do stamDrop(r) end
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     table.clear(conns)
 
@@ -2393,7 +2814,7 @@ sg.ResetOnSpawn   = false
 sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 sg.Parent         = pg
 
-local WIN_W, WIN_H = 310, 326
+local WIN_W, WIN_H = 350, 326
 
 win = Instance.new("Frame")
 win.Name             = "Window"
@@ -2518,7 +2939,7 @@ bind(UserInputService.InputChanged, function(inp)
     end
 end)
 
-local pageNames = { "Combate", "ESP", "Supply", "Pontos", "Extra", "Log" }
+local pageNames = { "Combate", "ESP", "Supply", "Pontos", "Extra", "Trap", "Log" }
 local pages, tabBtns = {}, {}
 
 local function showPage(name)
@@ -2645,7 +3066,7 @@ local function makeChip(parent, text, x, y, w, getter, setter)
     refresh()
 end
 
--- botão que alterna entre opções (método da UV, modo do sniper, modo do Auto Scrap)
+-- botão que alterna entre opções (método da UV, modos) ou executa uma ação
 local function makeCycle(parent, x, y, w, getText, cycle)
     local b = Instance.new("TextButton", parent)
     b.Size             = UDim2.new(0, w, 0, 24)
@@ -2664,8 +3085,10 @@ local function makeCycle(parent, x, y, w, getText, cycle)
     end)
 end
 
+local FULL_W = WIN_W - 20
+
 -- Combate
-makeToggle(pages["Combate"], "StunStick Triggerbot", 0,
+makeToggle(pages["Combate"], "StunStick Triggerbot (estrito)", 0,
     function() return cfg.stick.enabled end,
     function(v) cfg.stick.enabled = v end)
 
@@ -2676,11 +3099,11 @@ makeToggle(pages["Combate"], "UV Triggerbot", 40,
         if not v then uvStop(getEquippedTool()) end
     end)
 
-makeChip(pages["Combate"], "Pré-golpe (ping)", 0, 84, 145,
+makeChip(pages["Combate"], "Pré-golpe (ping)", 0, 82, 160,
     function() return cfg.stick.preswing end,
     function(v) cfg.stick.preswing = v end)
 
-makeChip(pages["Combate"], "Toque (mobile)", 151, 84, 139,
+makeChip(pages["Combate"], "Toque (celular)", 170, 82, 160,
     function() return cfg.input.touch end,
     function(v) cfg.input.touch = v end)
 
@@ -2693,7 +3116,7 @@ local UVM_TXT = {
 }
 local UVM_NEXT = { auto = "tap", tap = "hold", hold = "fire", fire = "activate", activate = "auto" }
 
-makeCycle(pages["Combate"], 0, 114, WIN_W - 20,
+makeCycle(pages["Combate"], 0, 110, FULL_W,
     function() return UVM_TXT[cfg.uv.method] or UVM_TXT.auto end,
     function()
         uvStop(getEquippedTool())
@@ -2703,7 +3126,14 @@ makeCycle(pages["Combate"], 0, 114, WIN_W - 20,
         uvState.confirmed = false
     end)
 
-makeLabel(pages["Combate"], "Stick: você mira, ele bate (alcance aprende sozinho, corpo vira no golpe, antecipa pelo ping). UV: mira na cabeça e liga sozinha — confere se a luz acendeu e troca o método até funcionar (veja o Log).", 144, 56)
+makeCycle(pages["Combate"], 0, 138, FULL_W,
+    function() return "Diagnóstico do item equipado (vai pro Log)" end,
+    function()
+        local t = getEquippedTool()
+        if t then task.spawn(diagTool, t) else log("Diag: equipe a UV ou o stick primeiro.") end
+    end)
+
+makeLabel(pages["Combate"], "Stick: você mira, ele bate (só com alcance real, linha de visão e mesma altura). UV: só segurar — mira na cabeça e liga sozinha.", 168, 32)
 
 -- ESP
 makeToggle(pages["ESP"], "Tracker (studs reais)", 0,
@@ -2747,25 +3177,29 @@ makeToggle(pages["Supply"], "Sniper (item no instante)", 40,
     end)
 
 local SNIPER_TXT = {
-    stay = "Sniper: PARADO (reage no instante, sem mover)",
-    tp   = "Sniper: TELEPORTA até a lootbox",
-    walk = "Sniper: ANDA até a lootbox",
+    stay  = "Sniper: PARADO (reage no instante, sem mover)",
+    glide = "Sniper: DESLIZA até a lootbox",
+    walk  = "Sniper: ANDA até a lootbox",
 }
-local SNIPER_NEXT = { stay = "tp", tp = "walk", walk = "stay" }
+local SNIPER_NEXT = { stay = "glide", glide = "walk", walk = "stay" }
 
-makeCycle(pages["Supply"], 0, 82, WIN_W - 20,
+makeCycle(pages["Supply"], 0, 80, FULL_W,
     function() return SNIPER_TXT[cfg.sniper.mode] end,
     function() cfg.sniper.mode = SNIPER_NEXT[cfg.sniper.mode] or "stay" end)
-
-makeLabel(pages["Supply"], "Itens do sniper (prioridade: esquerda -> direita, linha 1 depois 2)", 112, 16)
 
 for i, it in ipairs(ITEMS) do
     local col = (i - 1) % 3
     local row = math.floor((i - 1) / 3)
-    makeChip(pages["Supply"], it.label, col * 98, 132 + row * 28, 92,
+    makeChip(pages["Supply"], it.label, col * 112, 108 + row * 28, 106,
         function() return cfg.sniper.items[it.id] end,
         function(v) cfg.sniper.items[it.id] = v end)
 end
+
+makeLabel(pages["Supply"], "Itens do sniper: prioridade da esquerda pra direita, linha 1 depois 2.", 164, 14)
+
+makeCycle(pages["Supply"], 0, 178, FULL_W,
+    function() return "Diagnóstico: prompts perto de mim (vai pro Log)" end,
+    function() task.spawn(diagPrompts) end)
 
 -- Pontos
 makeToggle(pages["Pontos"], "Auto Scrap (coletar)", 0,
@@ -2784,13 +3218,13 @@ makeToggle(pages["Pontos"], "Incluir Flare Gun", 40,
     end)
 
 local FARM_TXT = {
-    pull = "Modo: TRAZER tudo (sem mover você)",
-    tp   = "Modo: TELEPORTA até cada scrap",
-    walk = "Modo: ANDA até cada scrap",
+    pull  = "Modo: TOCAR de onde você está (não move nada)",
+    glide = "Modo: DESLIZA até cada scrap",
+    walk  = "Modo: ANDA até cada scrap",
 }
-local FARM_NEXT = { pull = "tp", tp = "walk", walk = "pull" }
+local FARM_NEXT = { pull = "glide", glide = "walk", walk = "pull" }
 
-makeCycle(pages["Pontos"], 0, 82, WIN_W - 20,
+makeCycle(pages["Pontos"], 0, 82, FULL_W,
     function() return FARM_TXT[cfg.farm.mode] end,
     function()
         if farmOriginCF then farmReturn() end
@@ -2801,7 +3235,7 @@ makeToggle(pages["Pontos"], "Voltar ao ponto inicial", 112,
     function() return cfg.farm.returnWhenDone end,
     function(v) cfg.farm.returnWhenDone = v end)
 
-makeLabel(pages["Pontos"], "TRAZER coleta de onde você está. TELEPORTA pode dar flag no anti-cheat. ANDA é o mais seguro. Venda no Shop (Sell) pra virar pontos.", 152, 46)
+makeLabel(pages["Pontos"], "TOCAR não move você nem os scraps (era mover o scrap que dava flag). DESLIZA usa velocidade limitada (cfg.tp.speed). ANDA é o mais seguro. Venda no Shop (Sell) pra virar pontos.", 152, 48)
 
 -- Extra
 makeToggle(pages["Extra"], "Stamina infinita", 0,
@@ -2818,14 +3252,33 @@ makeToggle(pages["Extra"], "Sem dano de queda", 40,
     function() return cfg.fall.enabled end,
     function(v) cfg.fall.enabled = v end)
 
-makeChip(pages["Extra"], "Bloquear remote de queda (hook)", 0, 84, WIN_W - 20,
+afkRefresh = makeToggle(pages["Extra"], "AFK no alto (Rake não alcança)", 80,
+    function() return cfg.afk.enabled end,
+    function(v) cfg.afk.enabled = v end)
+
+makeChip(pages["Extra"], "Bloquear remote de queda (hook)", 0, 122, FULL_W,
     function() return cfg.fall.blockRemote end,
     function(v)
         cfg.fall.blockRemote = v
-        if v then installFallHook() end
+        if v then installHook() end
     end)
 
-makeLabel(pages["Extra"], "Queda: amortece o pouso um instante antes do chão (zera o dano medido pela velocidade). O bloqueio de remote só vale se o executor tiver hookmetamethod. Stamina: o Log diz o que foi achado; se o servidor controla, não funciona.", 114, 70)
+makeLabel(pages["Extra"], "AFK desliza pra cima e fica parado; desligar desce de volta. Queda: amortece o pouso antes do chão. Stamina: o Log diz o que foi achado; se o servidor controla, não funciona.", 152, 48)
+
+-- Trap
+makeCycle(pages["Trap"], 0, 0, FULL_W,
+    function() return "1) Aprender trap (coloque 1 na mão, 12s)" end,
+    function() task.spawn(startLearnTrap) end)
+
+makeCycle(pages["Trap"], 0, 30, FULL_W,
+    function() return "2) Trap no Rake AGORA" end,
+    function() task.spawn(trapOnRake) end)
+
+makeToggle(pages["Trap"], "Auto-trap (Rake perto)", 62,
+    function() return cfg.trap.auto end,
+    function(v) cfg.trap.auto = v end)
+
+makeLabel(pages["Trap"], "Passo 1: aperte Aprender e coloque um trap na mão — o script grava a chamada que posiciona o trap. Passo 2: o botão (ou o auto) repete a chamada com a posição do Rake no chão. Precisa de hookmetamethod; sem aprender, usa mira+clique (só serve se o jogo usa a mira). Veja o Log.", 106, 94)
 
 -- Log
 local logLbl = Instance.new("TextLabel", pages["Log"])
@@ -3042,6 +3495,32 @@ task.spawn(function()
             if farmOriginCF then pcall(farmReturn) end
             task.wait(0.3)
         end
+    end
+end)
+
+-- AFK
+task.spawn(function()
+    while alive do
+        pcall(afkLoopStep)
+        task.wait(0.3)
+    end
+end)
+
+-- auto-trap: joga o trap no Rake quando ele chega perto (com cooldown)
+task.spawn(function()
+    local last = 0
+    while alive do
+        if cfg.trap.auto then
+            local _, rhrp = getRake()
+            local ch      = lp.Character
+            local chrp    = ch and ch:FindFirstChild("HumanoidRootPart")
+            if rhrp and chrp and os.clock() - last >= cfg.trap.cooldown
+                and (rhrp.Position - chrp.Position).Magnitude <= cfg.trap.range then
+                last = os.clock()
+                pcall(trapOnRake)
+            end
+        end
+        task.wait(0.4)
     end
 end)
 
