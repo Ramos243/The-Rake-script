@@ -4,9 +4,11 @@
 -- ╚══════════════════════════════════════════════════════╝
 --
 -- ESTRUTURA: o Lua/Luau aceita no máx. 200 variáveis `local` ativas por função/arquivo.
--- A versão anterior passava disso (~245) e o script nem compilava (por isso "não aparecia
--- nada"). Agora cada módulo fica dentro de um bloco `do ... end` e só exporta o que os
--- outros usam. Se for mexer: não crie `local` solto no topo, coloque dentro do bloco.
+-- Cada módulo fica dentro de um bloco `do ... end` e só exporta o que os outros usam.
+-- Se for mexer: não crie `local` solto no topo, coloque dentro do bloco.
+--
+-- ERROS: tudo que roda em loop passa por safe(): se der erro, ele aparece na aba Log
+-- (antes ficava mudo e o módulo "não funcionava" sem dizer por quê).
 
 local Players                = game:GetService("Players")
 local RunService             = game:GetService("RunService")
@@ -33,12 +35,40 @@ local function bind(signal, fn)
     return c
 end
 
+-- o jogo pode trocar a câmera (respawn): mantém a referência certa
+bind(workspace:GetPropertyChangedSignal("CurrentCamera"), function()
+    camera = workspace.CurrentCamera
+end)
+
 -- log: vai pro console E pra aba "Log" da janela (dá pra tirar print no celular)
 local logLines = {}
 local function log(msg)
     print("[VANTA] " .. msg)
     logLines[#logLines + 1] = os.date("%H:%M:%S") .. " " .. msg
     if #logLines > 40 then table.remove(logLines, 1) end
+end
+
+-- roda fn(...) protegido; erro novo vai pro Log (1x por mensagem)
+local errSeen = {}
+local function safe(fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        local key = tostring(err):sub(1, 140)
+        if not errSeen[key] then
+            errSeen[key] = true
+            log("ERRO: " .. key)
+        end
+    end
+    return ok
+end
+
+-- aviso que só aparece 1x (ex.: "seu executor não tem X")
+local warned = {}
+local function warnOnce(key, msg)
+    if not warned[key] then
+        warned[key] = true
+        log(msg)
+    end
 end
 
 local sg       -- ScreenGui
@@ -73,16 +103,20 @@ local cfg = {
         noclip = true,         -- atravessa paredes só durante o deslize
     },
     afk = {
-        enabled = false,       -- sobe e fica parado no alto, onde o Rake não alcança
-        height  = 250,         -- studs acima de onde você está
-        speed   = 60,          -- studs/s da subida/descida
+        enabled     = false,   -- sobe e fica parado no alto, onde o Rake não alcança
+        height      = 250,     -- studs acima de onde você está
+        speed       = 60,      -- studs/s da subida/descida
+        auto        = false,   -- AUTOMÁTICO: sobe sozinho com vida baixa + Rake perto
+        hpBelow     = 0.5,     -- fração da vida abaixo da qual o automático sobe
+        rakeWithin  = 18,      -- studs: Rake mais perto que isso dispara o automático
+        backWhenFar = 120,     -- studs (na horizontal): Rake mais longe que isso (e vida >= 80%) -> desce
     },
     stick = {                  -- TRIGGERBOT: você mira, ele bate. Não trava a câmera.
         enabled      = true,   -- liga sozinho ao segurar o stick
         strict       = true,   -- modo estrito (anti hit no ar): alcance real + linha de visão + mesma altura
         strictMargin = 1.2,    -- studs: distância AGORA pode passar do alcance só até isso
         maxDy        = 4,      -- studs: diferença de altura máxima (outro andar não acerta)
-        losCheck     = true,   -- parede entre vocês -> não bate
+        losCheck     = true,   -- parede entre vocês -> não bate (ignora partes sem colisão)
         missStreak   = 2,      -- erros seguidos -> pausa + alcance menor + sem pré-golpe por 6s
         missPause    = 1.5,    -- s de pausa depois da sequência de erros
         preswing     = true,   -- técnica de high ping: bate ANTES do Rake chegar (ver strikeDistance)
@@ -151,6 +185,7 @@ local cfg = {
     },
     supply = {
         esp         = false,
+        -- nomes da lootbox (o botão "Aprender nome" na aba Supply acrescenta o certo sozinho)
         strong      = { "supply", "airdrop", "lootbox", "loot box" },
         weak        = { "crate" },
         -- nomes que NUNCA são a lootbox (marcadores, spawns, lojas, cenário da caverna)
@@ -538,8 +573,11 @@ end
 -- Desliza pra cima (cfg.afk.height studs) em velocidade limitada e FICA PARADO lá
 -- (HumanoidRootPart ancorado), onde o Rake não alcança. Ao desligar, desce do mesmo
 -- jeito e solta. Fica ligado após morrer: sobe de novo no respawn.
+-- AUTOMÁTICO (cfg.afk.auto): sobe sozinho quando a vida cai abaixo de hpBelow com o Rake
+-- a até rakeWithin studs; desce quando o Rake está a mais de backWhenFar studs (na
+-- horizontal) e a vida voltou a 80%.
 -- ══════════════════════════════════════
-local afk = { active = false, busy = false, origin = nil, refresh = nil }
+local afk = { active = false, busy = false, origin = nil, refresh = nil, autoUp = false }
 
 function afk.step()
     local ch  = lp.Character
@@ -550,6 +588,29 @@ function afk.step()
         return
     end
     if afk.busy then return end
+
+    -- automático
+    if cfg.afk.auto then
+        local _, rhrp = getRake()
+        local frac = hum.Health / math.max(hum.MaxHealth, 1)
+        if not cfg.afk.enabled then
+            if rhrp and frac < cfg.afk.hpBelow
+                and (rhrp.Position - hrp.Position).Magnitude <= cfg.afk.rakeWithin then
+                cfg.afk.enabled = true
+                afk.autoUp = true
+                if afk.refresh then afk.refresh() end
+                log("AFK automático: vida baixa e Rake perto, subindo.")
+            end
+        elseif afk.autoUp and afk.active then
+            local far = (not rhrp) or flat(rhrp.Position - hrp.Position).Magnitude > cfg.afk.backWhenFar
+            if far and frac >= 0.8 then
+                cfg.afk.enabled = false
+                afk.autoUp = false
+                if afk.refresh then afk.refresh() end
+                log("AFK automático: Rake longe e vida ok, descendo.")
+            end
+        end
+    end
 
     if cfg.afk.enabled and not afk.active then
         afk.busy   = true
@@ -565,6 +626,7 @@ function afk.step()
             log("AFK: no alto e parado.")
         elseif cfg.afk.enabled then
             cfg.afk.enabled = false   -- você mexeu no analógico durante a subida: cancela
+            afk.autoUp = false
             if afk.refresh then afk.refresh() end
             log("AFK cancelado.")
         end
@@ -657,7 +719,10 @@ do
     end
 
     local function sendTouch(down)
-        if not vim then return false end
+        if not vim then
+            warnOnce("novim", "Cliques: VirtualInputManager indisponível neste executor (caio em Tool:Activate).")
+            return false
+        end
         local x, y = viewPoint(0.80, 0.45)
         return (pcall(function()
             vim:SendTouchEvent(TOUCH_ID, down and 0 or 2, x, y)
@@ -676,6 +741,7 @@ do
         if fn then
             return (pcall(fn)) and true or false
         end
+        warnOnce("nomouse", "Cliques: sem VirtualInputManager nem mouse1press (caio em Tool:Activate).")
         return false
     end
 
@@ -756,7 +822,8 @@ end
 --    desce (stickResult); o acerto é detectado por queda de vida do Rake ou por ele
 --    parar de repente (stun).
 --  • distância AGORA também tem que estar perto (reach + strictMargin), não só a prevista.
---  • mesma altura (maxDy) e sem parede no meio (linha de visão).
+--  • mesma altura (maxDy) e sem parede no meio (linha de visão; partes sem colisão
+--    — gatilhos, efeitos — não bloqueiam).
 --  • pré-golpe só quando o Rake está VINDO na sua direção e já perto (approach).
 --  • o corpo vira pro Rake no instante do golpe (faceOnSwing).
 --  • 2 erros seguidos: pausa de 1,5s, alcance menor e sem pré-golpe por 6s.
@@ -778,6 +845,7 @@ do
 
     local losParams = RaycastParams.new()
     losParams.FilterType = Enum.RaycastFilterType.Exclude
+    losParams.RespectCanCollide = true
 
     local function hasLineOfSight(charHRP, rakeHRP)
         losParams.FilterDescendantsInstances = { lp.Character, rakeHRP.Parent }
@@ -956,7 +1024,10 @@ do
     end
 
     local function uvFireConns(tool, ev)
-        if not getConns then return false end
+        if not getConns then
+            warnOnce("nogetconns", "UV: método 'evento' precisa de getconnections (este executor não tem).")
+            return false
+        end
         return (pcall(function()
             for _, c in ipairs(getConns(tool[ev])) do c:Fire() end
         end))
@@ -1282,7 +1353,7 @@ do
     end
 
     local function stamTick()
-        if cfg.stamina.enabled then pcall(stam.step) end
+        if cfg.stamina.enabled then safe(stam.step) end
     end
     bind(RunService.Stepped, stamTick)
     bind(RunService.RenderStepped, stamTick)
@@ -1488,13 +1559,13 @@ local wsWarned = {}
 do
     local debugPrinted, baseWS = {}, nil
 
-    bind(RunService.Heartbeat, function(dt)
+    local function heartbeatBody(dt)
         -- trava de segurança: botão/toque virtual nunca fica preso apertado
         if heldVia and not uvHeld and os.clock() - heldSince > 0.6 then
             mouseButton(false)
         end
 
-        pcall(stam.step)
+        safe(stam.step)
 
         local char = lp.Character
         if not char then
@@ -1508,7 +1579,7 @@ do
             return
         end
 
-        pcall(fallStep, charHRP)
+        safe(fallStep, charHRP)
 
         local tool = getEquippedTool()
 
@@ -1559,6 +1630,10 @@ do
         else
             uvAbandon()   -- trocou de item: ao voltar pra UV ela liga de novo
         end
+    end
+
+    bind(RunService.Heartbeat, function(dt)
+        safe(heartbeatBody, dt)
     end)
 end
 
@@ -1915,11 +1990,14 @@ do
         for _, K in ipairs(kinds) do
             if K.def.enabled() then K.consider(d, true) end
         end
-        if supplyKind.def.enabled() and (d:IsA("ProximityPrompt") or d:IsA("ClickDetector")) then
+        -- peças/prompts de uma caixa chegam DEPOIS do Model: reavalia os ancestrais
+        -- (antes, um Model que ainda estava vazio na hora ficava descartado pra sempre)
+        if supplyKind.def.enabled()
+            and (d:IsA("ProximityPrompt") or d:IsA("ClickDetector") or d:IsA("BasePart")) then
             local m = d.Parent
             for _ = 1, 4 do
                 if not m or m == workspace then break end
-                if m:IsA("Model") or m:IsA("BasePart") then supplyKind.consider(m, false) end
+                if m:IsA("Model") or m:IsA("BasePart") then supplyKind.consider(m, true) end
                 m = m.Parent
             end
         end
@@ -1987,7 +2065,7 @@ end
 
 -- ══════════════════════════════════════
 -- LOOTBOX: abrir instantâneo + SNIPER (item no instante)
--- Exporta (lootbox.*): step, poll, resetTools, diag, fire, touch, busy
+-- Exporta (lootbox.*): step, poll, resetTools, diag, fire, touch, busy, learnName
 -- ══════════════════════════════════════
 local lootbox = {}
 do
@@ -2114,6 +2192,9 @@ do
             if fireprompt and n % 2 == 1 then
                 pcall(fireprompt, d)
             else
+                if not fireprompt then
+                    warnOnce("nofireprompt", "Prompts: este executor não tem fireproximityprompt; uso InputHoldBegin/End (só funciona com o prompt aparecendo na tela, ou seja, perto).")
+                end
                 pcall(function()
                     d:InputHoldBegin()
                     task.wait(0.1)
@@ -2121,7 +2202,11 @@ do
                 end)
             end
         else
-            if fireclick then pcall(fireclick, d) end
+            if fireclick then
+                pcall(fireclick, d)
+            else
+                warnOnce("nofireclick", "Cliques: este executor não tem fireclickdetector.")
+            end
         end
         return true
     end
@@ -2132,6 +2217,8 @@ do
                 fireTouch(hrp, part, 0)
                 fireTouch(hrp, part, 1)
             end)
+        else
+            warnOnce("nofiretouch", "Toque forçado: este executor não tem firetouchinterest (coletar de longe não funciona; use DESLIZA ou ANDA).")
         end
     end
 
@@ -2181,6 +2268,59 @@ do
             end
             log(string.format("  %s %s %dst%s", d:IsA("ProximityPrompt") and "PP" or "CD", path, math.floor(list[i].dist), extra))
         end
+    end
+
+    -- APRENDER NOME: fique perto da lootbox e aperte o botão. Pega o prompt/clique mais
+    -- perto (até 30 studs), sobe até o Model da caixa e adiciona o nome dela à lista de
+    -- nomes da lootbox. Resolve o caso de a lootbox ter um nome que a lista padrão não tem.
+    local BAD_NAMES = { model = true, part = true, folder = true, meshpart = true, handle = true, base = true }
+
+    local function learnName()
+        local ch  = lp.Character
+        local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        log("Lootbox: procurando o prompt/clique mais perto (30 studs)...")
+        local bestD, bestRoot = 30, nil
+        local n = 0
+        for _, d in ipairs(workspace:GetDescendants()) do
+            n += 1
+            if n % 4000 == 0 then task.wait() end
+            if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
+                local dist = interactableDist(d)
+                if dist and dist < bestD then
+                    local m, root = d.Parent, nil
+                    while m and m ~= workspace do
+                        if m:IsA("Model") or m:IsA("BasePart") then root = m end
+                        local pr = m.Parent
+                        if pr == workspace or (pr and pr:IsA("Folder")) then break end
+                        m = pr
+                    end
+                    if root then bestD, bestRoot = dist, root end
+                end
+            end
+        end
+        if not bestRoot then
+            log("  nenhum prompt/clique perto. Chegue mais perto da lootbox (ou use o Diagnóstico).")
+            return
+        end
+        local name = bestRoot.Name:lower()
+        if #name < 3 or BAD_NAMES[name] then
+            log("  nome genérico ('" .. bestRoot.Name .. "'): não dá pra aprender por nome.")
+            return
+        end
+        local exists = false
+        for _, s in ipairs(cfg.supply.strong) do
+            if s == name then exists = true end
+        end
+        if not exists then cfg.supply.strong[#cfg.supply.strong + 1] = name end
+        for i = #cfg.supply.exclude, 1, -1 do
+            if cfg.supply.exclude[i] == name then table.remove(cfg.supply.exclude, i) end
+        end
+        log("Lootbox: aprendi o nome '" .. bestRoot.Name .. "' (a " .. math.floor(bestD)
+            .. " studs). Ligue o ESP/abrir/sniper pra ela aparecer.")
+        supplyKind.clear()
+        supplyKind.scanned = false
+        syncKind(supplyKind)
     end
 
     -- SNIPER por evento: item que você quer caiu no chão -> toca/aciona na hora, repetindo
@@ -2410,7 +2550,7 @@ do
     end
 
     bind(RunService.Heartbeat, function()
-        pcall(sniperGuiTick)
+        safe(sniperGuiTick)
     end)
 
     local function dumpCrate(crate)
@@ -2659,9 +2799,10 @@ do
     function lootbox.resetTools() knownTools = nil end
     function lootbox.busy() return sniperOrigin ~= nil or sniperTrip end
 
-    lootbox.diag  = diagPrompts
-    lootbox.fire  = fireInteractable
-    lootbox.touch = touchPart
+    lootbox.diag      = diagPrompts
+    lootbox.learnName = learnName
+    lootbox.fire      = fireInteractable
+    lootbox.touch     = touchPart
 end
 
 -- ══════════════════════════════════════
@@ -2716,11 +2857,11 @@ do
             if inst.Parent and (farmSkip[inst] or 0) < now then
                 local part = primaryPart(inst)
                 if part then
-                    local safe = true
+                    local safeFromRake = true
                     if rhrp and (part.Position - rhrp.Position).Magnitude < cfg.farm.rakeSafe then
-                        safe = false
+                        safeFromRake = false
                     end
-                    if safe then
+                    if safeFromRake then
                         local d = (part.Position - chrp.Position).Magnitude
                         if not bestD or d < bestD then
                             best, bestPart, bestD = inst, part, d
@@ -2787,12 +2928,12 @@ do
             return not (cfg.farm.enabled and best.Parent) or afk.active
         end
 
-        local busy
+        local reached, busy
         if cfg.farm.mode == "glide" then
-            _, busy = glideTo("farm", bestPart.Position + Vector3.new(0, 2, 0),
+            reached, busy = glideTo("farm", bestPart.Position + Vector3.new(0, 2, 0),
                 cfg.tp.speed, abort, cfg.farm.pauseNearRake)
         else
-            _, busy = walkTo("farm", bestPart.Position, 3, 20, abort, cfg.farm.pauseNearRake)
+            reached, busy = walkTo("farm", bestPart.Position, 3, 20, abort, cfg.farm.pauseNearRake)
         end
         if busy then return end
 
@@ -3257,10 +3398,12 @@ do
             function(v) cfg.sniper.items[it.id] = v end)
     end
 
-    makeLabel(pages["Supply"], "Itens do sniper: prioridade da esquerda pra direita, linha 1 depois 2.", 164, 14)
+    makeCycle(pages["Supply"], 0, 170, 162,
+        function() return "Aprender nome da lootbox" end,
+        function() task.spawn(lootbox.learnName) end)
 
-    makeCycle(pages["Supply"], 0, 178, FULL_W,
-        function() return "Diagnóstico: prompts perto de mim (vai pro Log)" end,
+    makeCycle(pages["Supply"], 168, 170, 162,
+        function() return "Diagnóstico (Log)" end,
         function() task.spawn(lootbox.diag) end)
 
     -- Pontos
@@ -3316,16 +3459,23 @@ do
 
     afk.refresh = makeToggle(pages["Extra"], "AFK no alto (Rake não alcança)", 80,
         function() return cfg.afk.enabled end,
-        function(v) cfg.afk.enabled = v end)
+        function(v)
+            cfg.afk.enabled = v
+            if not v then afk.autoUp = false end
+        end)
 
-    makeChip(pages["Extra"], "Bloquear remote de queda (hook)", 0, 122, FULL_W,
+    makeChip(pages["Extra"], "AFK automático", 0, 122, 160,
+        function() return cfg.afk.auto end,
+        function(v) cfg.afk.auto = v end)
+
+    makeChip(pages["Extra"], "Bloquear remote de queda", 170, 122, 160,
         function() return cfg.fall.blockRemote end,
         function(v)
             cfg.fall.blockRemote = v
             if v then installHook() end
         end)
 
-    makeLabel(pages["Extra"], "AFK desliza pra cima e fica parado; desligar desce de volta. Queda: amortece o pouso antes do chão. Stamina: o Log diz o que foi achado; se o servidor controla, não funciona.", 152, 48)
+    makeLabel(pages["Extra"], "AFK desliza pra cima e fica parado; o automático sobe com vida baixa + Rake perto e desce quando ele sai. Queda: amortece o pouso. Stamina: o Log diz o que foi achado; se o servidor controla, não funciona.", 152, 48)
 
     -- Trap
     makeCycle(pages["Trap"], 0, 0, FULL_W,
@@ -3505,17 +3655,17 @@ do
     end)
 
     task.spawn(function()
-        local since, warned = nil, false
+        local since, warnedTracker = nil, false
         while alive do
             if cfg.tracker.enabled then
                 since = since or os.clock()
-                pcall(scanTracker)
-                if not warned and trackerCount() == 0 and os.clock() - since > 10 then
-                    warned = true
+                safe(scanTracker)
+                if not warnedTracker and trackerCount() == 0 and os.clock() - since > 10 then
+                    warnedTracker = true
                     log("Tracker: nenhum texto com 'signal' ou 'studs'. Equipa o Tracker e olha o Log.")
                 end
             else
-                since, warned = nil, false
+                since, warnedTracker = nil, false
             end
             task.wait(1)
         end
@@ -3523,7 +3673,7 @@ do
 
     task.spawn(function()
         while alive do
-            pcall(tickKinds)
+            safe(tickKinds)
             task.wait(0.2)
         end
     end)
@@ -3531,7 +3681,7 @@ do
     task.spawn(function()
         while alive do
             if cfg.open.enabled or cfg.sniper.enabled then
-                pcall(lootbox.step)
+                safe(lootbox.step)
             end
             task.wait(cfg.sniper.enabled and 0.05 or 0.12)
         end
@@ -3540,7 +3690,7 @@ do
     task.spawn(function()
         while alive do
             if supplyKind.def.enabled() then
-                pcall(lootbox.poll)
+                safe(lootbox.poll)
             else
                 lootbox.resetTools()
             end
@@ -3551,19 +3701,19 @@ do
     task.spawn(function()
         while alive do
             if cfg.farm.enabled then
-                pcall(farm.step)
+                safe(farm.step)
                 task.wait(cfg.farm.mode == "pull" and 0.5 or 0.05)
             else
-                if farm.hasOrigin() then pcall(farm.ret) end
+                if farm.hasOrigin() then safe(farm.ret) end
                 task.wait(0.3)
             end
         end
     end)
 
-    -- AFK
+    -- AFK (inclui o automático)
     task.spawn(function()
         while alive do
-            pcall(afk.step)
+            safe(afk.step)
             task.wait(0.3)
         end
     end)
@@ -3579,12 +3729,17 @@ do
                 if rhrp and chrp and os.clock() - last >= cfg.trap.cooldown
                     and (rhrp.Position - chrp.Position).Magnitude <= cfg.trap.range then
                     last = os.clock()
-                    pcall(trapOnRake)
+                    safe(trapOnRake)
                 end
             end
             task.wait(0.4)
         end
     end)
+
+    -- relatório de capacidades do executor (o que NÃO existe aqui explica módulo que "não funciona")
+    local function yn(v) return v and "ok" or "NÃO" end
+    log("Executor: vim " .. yn(vim) .. " | firetouch " .. yn(fireTouch) .. " | fireprompt " .. yn(fireprompt)
+        .. " | getconns " .. yn(getConns) .. " | hook " .. yn(hookmetamethod) .. " | getgc " .. yn(getgc))
 end
 
 env.VANTA_UNLOAD = unload
